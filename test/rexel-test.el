@@ -4219,5 +4219,366 @@ passed on.  Return (PROMPTS . METHODS), the methods oldest first."
           (should-not (rexel-block-buffer "lookup:none"))
           (should-not (rexel-block-buffer nil)))))))
 
+(ert-deftest rexel-test-block-buffer-on-connection ()
+  "With a connection, only the live buffer it streams the block into is found."
+  (let ((conn (rexel--make-conn :endpoints (list "a")))
+        (other (rexel--make-conn :endpoints (list "b")))
+        (dead (generate-new-buffer "rexel-test-dead")))
+    (rexel-test--with-lookup-block buf conn "lookup:s" "lookup:1"
+      (puthash "lookup:1" buf (rexel--conn-blocks conn))
+      (should (eq buf (rexel-block-buffer "lookup:1" conn)))
+      (should (eq buf (rexel-block-buffer "lookup:1")))
+      (should-not (rexel-block-buffer "lookup:1" other))
+      (should-not (rexel-block-buffer "lookup:none" conn))
+      (should-not (rexel-block-buffer nil conn)))
+    (kill-buffer dead)
+    (puthash "lookup:2" dead (rexel--conn-blocks conn))
+    (should-not (rexel-block-buffer "lookup:2" conn))))
+
+(ert-deftest rexel-test-connection-lookups ()
+  "Packages find the ready connections, their hosts and a block's location."
+  (let* ((local (rexel--make-conn :endpoints (list "a") :client-id t))
+         (remote (rexel--make-conn :endpoints (list "b") :host "box"
+                                   :client-id "client:2"))
+         (opening (rexel--make-conn :endpoints (list "c") :host "far"))
+         (rexel--conns (list local remote opening)))
+    (should (equal (list local remote) (rexel-connections)))
+    (should (rexel-connection-ready-p remote))
+    (should-not (rexel-connection-ready-p opening))
+    (should-not (rexel-connection-host local))
+    (should (equal "box" (rexel-connection-host remote)))
+    (rexel-test--with-lookup-block buf remote "lookup:s" "lookup:b"
+      (should (equal (list remote "lookup:s" "lookup:b")
+                     (rexel-block-location buf)))
+      (with-current-buffer buf
+        (should (equal (list remote "lookup:s" "lookup:b")
+                       (rexel-block-location)))))
+    ;; A block buffer whose connection closed has no location.
+    (rexel-test--with-lookup-block buf nil "lookup:s" "lookup:b"
+      (should-not (rexel-block-location buf)))
+    (with-temp-buffer
+      (should-not (rexel-block-location)))))
+
+(ert-deftest rexel-test-request ()
+  "`rexel-request' calls a method and hands the answer to its callback."
+  (rexel-test--with-fake-conn sent
+    (let ((conn rexel--conn)
+          answer)
+      (rexel-request conn "session.list" nil
+                     (lambda (result err) (setq answer (list result err))))
+      (should (equal "session.list" (alist-get 'method (car sent))))
+      (should-not (assq 'payload (car sent)))
+      (rexel-test--respond conn (car sent) '((sessions . [])))
+      (should (equal '(((sessions . [])) nil) answer)))))
+
+(defmacro rexel-test--with-session-requests (log &rest body)
+  "Run BODY with `rexel--request' logging (METHOD PAYLOAD) in LOG.
+Each answer waits in `rexel-test--pending' as a callback, last first."
+  (declare (indent 1))
+  `(let ((rexel-test--pending nil)
+         (,log nil)
+         (conn (rexel--make-conn :endpoints (list "none"))))
+     (cl-letf (((symbol-function 'rexel--ready-p) (lambda (_conn) t))
+               ((symbol-function 'rexel--request)
+                (lambda (_conn method payload &optional callback)
+                  (push (list method payload) ,log)
+                  (push callback rexel-test--pending))))
+       ,@body)))
+
+(defvar rexel-test--pending nil
+  "Callbacks of the requests `rexel-test--with-session-requests' logged.")
+
+(ert-deftest rexel-test-request-in-session-attached ()
+  "A request about an attached or reattaching session is sent directly."
+  (rexel-test--with-session-requests log
+    (setf (rexel--conn-sessions conn) (list (cons "s" nil)))
+    (let (answer)
+      (rexel-request-in-session conn "s" "m" '((a . 1))
+                                (lambda (r e) (setq answer (list r e))))
+      (should (equal '(("m" ((a . 1)))) log))
+      (funcall (car rexel-test--pending) 'ok nil)
+      (should (equal '(ok nil) answer)))
+    (setf (rexel--conn-sessions conn) nil
+          (rexel--conn-attaching conn) (list "s")
+          log nil)
+    (rexel-request-in-session conn "s" "m" nil #'ignore)
+    (should (equal '(("m" nil)) log))))
+
+(ert-deftest rexel-test-request-in-session-unattached ()
+  "Attach, then request; the callback gets the answer and nothing detaches."
+  (rexel-test--with-session-requests log
+    (let (answer)
+      (rexel-request-in-session conn "s" "m" '((a . 1))
+                                (lambda (r e) (setq answer (list r e))))
+      (should (equal '(("session.attach" ((session_id . "s")))) log))
+      (funcall (car rexel-test--pending) 'attached nil)
+      (should (equal "m" (car (car log))))
+      (should-not answer)
+      (funcall (car rexel-test--pending) 'result nil)
+      (should (equal '(("m" ((a . 1)))
+                       ("session.attach" ((session_id . "s"))))
+                     log))
+      (should (equal '(result nil) answer)))))
+
+(ert-deftest rexel-test-request-in-session-method-error ()
+  "A failing method gives the callback the error and sends no detach."
+  (rexel-test--with-session-requests log
+    (let (answer)
+      (rexel-request-in-session conn "s" "m" nil
+                                (lambda (r e) (setq answer (list r e))))
+      (funcall (car rexel-test--pending) 'attached nil)
+      (funcall (car rexel-test--pending) nil '((code . "not_found")))
+      (should (equal '("m" "session.attach") (mapcar #'car log)))
+      (should (equal '(nil ((code . "not_found"))) answer)))))
+
+(ert-deftest rexel-test-request-in-session-attach-error ()
+  "A failed attach gives the callback the error and sends no method."
+  (rexel-test--with-session-requests log
+    (let (answer)
+      (rexel-request-in-session conn "s" "m" nil
+                                (lambda (r e) (setq answer (list r e))))
+      (funcall (car rexel-test--pending) nil '((code . "conflict")))
+      (should (equal '(("session.attach" ((session_id . "s")))) log))
+      (should (equal '(nil ((code . "conflict"))) answer)))))
+
+(ert-deftest rexel-test-show-block ()
+  "A block with a buffer is shown at once, one without once attached."
+  (rexel-test--with-fake-conn sent
+    (let ((conn rexel--conn)
+          (buf (generate-new-buffer "rexel-test-show")))
+      (unwind-protect
+          (save-window-excursion
+            (switch-to-buffer "*scratch*")
+            (delete-other-windows)
+            (puthash "block:00000a" buf (rexel--conn-blocks conn))
+            (should (eq buf (rexel-show-block conn "s" "block:00000a")))
+            (should (eq buf (window-buffer)))
+            (should-not sent)
+            ;; Without a buffer the session is attached first.
+            (remhash "block:00000a" (rexel--conn-blocks conn))
+            (switch-to-buffer "*scratch*")
+            (cl-letf (((symbol-function 'rexel--ensure-block-buffer)
+                       (lambda (conn sid bid)
+                         (with-current-buffer buf
+                           (setq rexel--session-id sid rexel--block-id bid))
+                         (puthash bid buf (rexel--conn-blocks conn)))))
+              (should-not (rexel-show-block conn "t" "block:00000a"))
+              (should (equal "session.attach" (alist-get 'method (car sent))))
+              (should (equal '((session_id . "t")) (alist-get 'payload (car sent))))
+              (should (equal "*scratch*" (buffer-name (window-buffer))))
+              (rexel-test--respond conn (car sent)
+                                   `((view . ,(rexel-test--view "block:00000a"))))
+              (should (eq buf (window-buffer)))
+              (should (= 1 (length (window-list))))))
+        (kill-buffer buf)))))
+
+;;; Client actions
+
+(defconst rexel-test--action-spec
+  '(:name "test.echo" :title "Echo" :description "Return the text."
+          :args ((type . "object")))
+  "An action spec without its function.")
+
+(defun rexel-test--action (function)
+  "Return `rexel-test--action-spec' with FUNCTION."
+  (append rexel-test--action-spec (list :function function)))
+
+(defun rexel-test--welcome-message (&optional resumed)
+  "Return a welcome of a client, new or RESUMED, as the server sends it."
+  (json-serialize
+   `((type . "welcome") (protocol . "rex.control.v1")
+     (api_revision . ,rexel--api-revision)
+     (client . ((id . "client:1") (reconnect_token . "tok")
+                (resumed . ,(if resumed t :false)))))))
+
+(defun rexel-test--perform (conn action &optional args)
+  "Receive a call of ACTION with ARGS on CONN, as the server sends it."
+  (rexel--on-control-message
+   conn (json-serialize
+         `((type . "event")
+           (payload
+            . ((type . "client_perform_requested")
+               (payload
+                . ((call_id . "call:1")
+                   (action . ,action)
+                   ,@(when args `((args . ,args)))
+                   (origin . "cli")
+                   (session_id . "session:1")
+                   (block_id . "block:1")
+                   (requester . ((client_id . "client:9")
+                                 (principal . ((uid . 1000)))))))))))))
+
+(defmacro rexel-test--with-messages (messages &rest body)
+  "Run BODY with the messages shown collected in MESSAGES, newest first."
+  (declare (indent 1))
+  `(cl-letf (((symbol-function 'message)
+              (lambda (format &rest args)
+                (push (apply #'format format args) ,messages))))
+     ,@body))
+
+(ert-deftest rexel-test-hello-carries-label ()
+  "The hello names the client by `rexel-client-label', a string or a function."
+  (pcase-dolist (`(,label ,expected)
+                 `(("emacs-1@h" "emacs-1@h")
+                   (nil nil)
+                   (,(lambda () "emacs-2@h") "emacs-2@h")))
+    (rexel-test--with-fake-conn sent
+      (let ((rexel-client-label label))
+        (cl-letf (((symbol-function 'rexel--ws-open)
+                   (lambda (_endpoint _path _protocol on-open &rest _)
+                     (funcall on-open 'ws) 'ws)))
+          (rexel--dial rexel--conn)))
+      (let ((client (alist-get 'client (car sent))))
+        (should (equal "rexel" (alist-get 'name client)))
+        (should (equal expected (alist-get 'label client)))
+        (should (eq (and expected t) (and (assq 'label client) t)))))))
+
+(ert-deftest rexel-test-welcome-declares-actions ()
+  "Every welcome, of a new client or a resumed one, declares the actions."
+  (rexel-test--with-fake-conn sent
+    (let ((conn rexel--conn)
+          (rexel-client-actions
+           (list (rexel-test--action #'ignore)
+                 (list :name "test.bare" :title "Bare" :function #'ignore)))
+          messages)
+      (setf (alist-get "s" (rexel--conn-sessions conn) nil nil #'equal) "work")
+      (cl-letf (((symbol-function 'rexel--reattach) #'ignore))
+        (rexel-test--with-messages messages
+          (dolist (resumed '(nil t))
+            (setq sent nil)
+            (setf (rexel--conn-delay conn) (and resumed 4))
+            (rexel--on-control-message conn (rexel-test--welcome-message resumed))
+            (should (= 1 (rexel-test--count "client.keymap" sent)))
+            (let* ((request (rexel-test--find "client.keymap" sent))
+                   (actions (alist-get 'actions (alist-get 'payload request)))
+                   (echo (aref actions 0))
+                   (bare (aref actions 1)))
+              (should (= 2 (length actions)))
+              (should (equal "test.echo" (alist-get 'name echo)))
+              (should (equal "Echo" (alist-get 'title echo)))
+              (should (equal "client" (alist-get 'kind echo)))
+              (should (equal "Return the text." (alist-get 'description echo)))
+              (should (equal '((type . "object")) (alist-get 'args echo)))
+              (should (equal "test.bare" (alist-get 'name bare)))
+              (should (equal "client" (alist-get 'kind bare)))
+              (should-not (assq 'description bare))
+              (should-not (assq 'args bare))))))))
+  (rexel-test--with-fake-conn sent
+    (let ((rexel-client-actions nil))
+      (rexel--on-control-message rexel--conn (rexel-test--welcome-message))
+      (should (rexel--conn-client-id rexel--conn))
+      (should-not (rexel-test--find "client.keymap" sent)))))
+
+(ert-deftest rexel-test-perform-replies-result ()
+  "An action is called with the arguments and the call, its value the reply."
+  (rexel-test--with-fake-conn sent
+    (let* ((conn rexel--conn)
+           (called nil)
+           (rexel-client-actions
+            (list (rexel-test--action
+                   (lambda (args call)
+                     (push (list args call) called)
+                     `((echo . ,(alist-get 'text args))))))))
+      (rexel-test--perform conn "test.echo" '((text . "hi") (items . [1 2])))
+      (should (= 1 (length called)))
+      (pcase-let ((`(,args ,call) (car called)))
+        (should (equal '((text . "hi") (items . [1 2])) args))
+        (should (eq conn (alist-get 'conn call)))
+        (should (equal "call:1" (alist-get 'call_id call)))
+        (should (equal "test.echo" (alist-get 'action call)))
+        (should (equal "cli" (alist-get 'origin call)))
+        (should (equal "session:1" (alist-get 'session_id call)))
+        (should (equal "block:1" (alist-get 'block_id call)))
+        (should (equal "client:9"
+                       (alist-get 'client_id (alist-get 'requester call)))))
+      (should (= 1 (length sent)))
+      (should (equal "client.reply" (alist-get 'method (car sent))))
+      (should (equal '((call_id . "call:1") (result . ((echo . "hi"))))
+                     (alist-get 'payload (car sent)))))))
+
+(ert-deftest rexel-test-perform-unknown-action ()
+  "A call of an action not declared is answered with an error, and said."
+  (rexel-test--with-fake-conn sent
+    (let ((rexel-client-actions (list (rexel-test--action #'ignore)))
+          messages)
+      (rexel-test--with-messages messages
+        (rexel-test--perform rexel--conn "test.nosuch"))
+      (should (= 1 (length sent)))
+      (let ((payload (alist-get 'payload (car sent))))
+        (should (equal "client.reply" (alist-get 'method (car sent))))
+        (should (equal "call:1" (alist-get 'call_id payload)))
+        (should (equal "unknown_action"
+                       (alist-get 'code (alist-get 'error payload))))
+        (should-not (assq 'result payload)))
+      (should (string-match-p "test\\.nosuch" (car messages))))))
+
+(ert-deftest rexel-test-perform-signal ()
+  "A call whose function signals is answered with the error's message."
+  (rexel-test--with-fake-conn sent
+    (let ((rexel-client-actions
+           (list (rexel-test--action (lambda (&rest _) (error "Boom %d" 3)))))
+          messages)
+      (rexel-test--with-messages messages
+        (rexel-test--perform rexel--conn "test.echo"))
+      (should (= 1 (length sent)))
+      (let ((payload (alist-get 'payload (car sent))))
+        (should (equal "failed" (alist-get 'code (alist-get 'error payload))))
+        (should (equal "Boom 3" (alist-get 'message (alist-get 'error payload))))
+        (should-not (assq 'result payload)))
+      (should (string-match-p "Boom 3" (car messages))))))
+
+(ert-deftest rexel-test-perform-too-large ()
+  "A result larger than `rexel-client-reply-max-bytes' is not sent."
+  (rexel-test--with-fake-conn sent
+    (let* ((size 200)
+           (rexel-client-reply-max-bytes 100)
+           (rexel-client-actions
+            (list (rexel-test--action (lambda (&rest _) (make-string size ?x)))))
+           messages)
+      (rexel-test--with-messages messages
+        (rexel-test--perform rexel--conn "test.echo"))
+      (should (= 1 (length sent)))
+      (let ((payload (alist-get 'payload (car sent))))
+        (should (equal "too_large" (alist-get 'code (alist-get 'error payload))))
+        (should-not (assq 'result payload)))
+      (should (string-match-p "test\\.echo" (car messages)))
+      ;; One that fits is sent.
+      (setq size 20 sent nil)
+      (rexel-test--perform rexel--conn "test.echo")
+      (should (equal (make-string 20 ?x)
+                     (alist-get 'result (alist-get 'payload (car sent))))))))
+
+(ert-deftest rexel-test-actions-update-all-conns ()
+  "The label is set and the actions declared on every ready connection."
+  (let* ((one (rexel--make-conn :endpoints (list "a") :client-id t))
+         (two (rexel--make-conn :endpoints (list "b") :client-id "client:2"))
+         (opening (rexel--make-conn :endpoints (list "c")))
+         (rexel--conns (list one two opening))
+         (rexel-client-actions (list (rexel-test--action #'ignore)))
+         (sent nil))
+    (cl-letf (((symbol-function 'rexel--send)
+               (lambda (conn object) (push (cons conn object) sent))))
+      (cl-flet ((requests (conn)
+                  (mapcar #'cdr (seq-filter (lambda (s) (eq conn (car s))) sent))))
+        (let ((rexel-client-label "emacs-1@h"))
+          (rexel-client-actions-update))
+        (dolist (conn (list one two))
+          (let* ((requests (requests conn))
+                 (label (rexel-test--find "client.set_label" requests))
+                 (keymap (alist-get 'payload
+                                    (rexel-test--find "client.keymap" requests))))
+            (should (= 2 (length requests)))
+            (should (equal '((label . "emacs-1@h")) (alist-get 'payload label)))
+            (should (equal "test.echo"
+                           (alist-get 'name (aref (alist-get 'actions keymap) 0))))))
+        (should-not (requests opening))
+        ;; Without a label only the actions are declared.
+        (setq sent nil)
+        (let ((rexel-client-label nil))
+          (rexel-client-actions-update))
+        (should (equal '("client.keymap")
+                       (mapcar (lambda (request) (alist-get 'method request))
+                               (requests one))))))))
+
 (provide 'rexel-test)
 ;;; rexel-test.el ends here

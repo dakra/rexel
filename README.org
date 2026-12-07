@@ -595,16 +595,17 @@ A package finds the block buffers, and what each of them shows, with the
 functions below.  BUFFER is a block buffer, by default the current buffer;
 for any other buffer they return =nil=.
 
-| Function                        | Returns                                                                                                                                                             |
-|---------------------------------+---------------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| =(rexel-block-p BUFFER)=        | Non-nil if BUFFER shows a block, also while it is disconnected.                                                                                                     |
-| =(rexel-block-id BUFFER)=       | The block's ID, such as ="block:<uuid>"=.                                                                                                                           |
-| =(rexel-session-id BUFFER)=     | The ID of the block's session, such as ="session:<uuid>"=.                                                                                                          |
-| =(rexel-session-label BUFFER)=  | The session's label, =nil= without a server connection.                                                                                                             |
-| =(rexel-host BUFFER)=           | The label of the block's server, as in =rexel-hosts= or Rex's own list; =nil= for the server found on this machine without either, and without a server connection. |
-| =(rexel-block-live-p BUFFER)=   | Non-nil while the terminal has the block's content and its output.                                                                                                  |
-| =(rexel-block-buffers)=         | The block buffers, most recently selected first.                                                                                                                    |
-| =(rexel-block-buffer BLOCK-ID)= | The buffer of a block; of several, as for a server attached to at two addresses, the most recently selected.                                                        |
+| Function                             | Returns                                                                                                                                                                               |
+|--------------------------------------+---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| =(rexel-block-p BUFFER)=             | Non-nil if BUFFER shows a block, also while it is disconnected.                                                                                                                       |
+| =(rexel-block-id BUFFER)=            | The block's ID, such as ="block:<uuid>"=.                                                                                                                                             |
+| =(rexel-session-id BUFFER)=          | The ID of the block's session, such as ="session:<uuid>"=.                                                                                                                            |
+| =(rexel-session-label BUFFER)=       | The session's label, =nil= without a server connection.                                                                                                                               |
+| =(rexel-host BUFFER)=                | The label of the block's server, as in =rexel-hosts= or Rex's own list; =nil= for the server found on this machine without either, and without a server connection.                   |
+| =(rexel-block-live-p BUFFER)=        | Non-nil while the terminal has the block's content and its output.                                                                                                                    |
+| =(rexel-block-buffers)=              | The block buffers, most recently selected first.                                                                                                                                      |
+| =(rexel-block-buffer BLOCK-ID CONN)= | The buffer of a block; of several, as for a server attached to at two addresses, the most recently selected.  With CONN, only the live buffer that connection streams the block into. |
+| =(rexel-block-location BUFFER)=      | =(CONN SESSION-ID BLOCK-ID)=, CONN the server connection; =nil= without one.                                                                                                          |
 
 A block buffer is a ghostel buffer: =ghostel-send-string= in it types into
 the block and =ghostel-paste-string= pastes, and =(rexel-upload-file FILES
@@ -627,6 +628,58 @@ the blocks of a session that is detached or destroyed (=kill-buffer-hook=).
               (rexel-block-buffers)))
 #+end_src
 
+* Client actions
+
+Rex's command line and other Rex clients can call actions that Emacs
+offers.  =rexel-client-label= names this Emacs on the servers it is
+connected to, and =rexel-client-actions= lists the actions, each a plist
+with a name, a title, an optional description and JSON Schema of its
+arguments, and the function that answers a call:
+
+#+begin_src emacs-lisp
+(setq rexel-client-label (format "emacs-%d" (emacs-pid)))
+(add-to-list 'rexel-client-actions
+             (list :name "emacs.buffer-name"
+                   :title "Buffer name"
+                   :description "Name the selected window's buffer."
+                   :args '((type . "object"))
+                   :function (lambda (_args _call)
+                               `((name . ,(buffer-name
+                                           (window-buffer (selected-window))))))))
+(rexel-client-actions-update)
+#+end_src
+
+#+begin_src sh
+rex -C emacs-12345 do emacs.buffer-name --json
+#+end_src
+
+The function receives the call's arguments as an alist and an alist
+that describes the call: the connection it came on, its ID, the action,
+the session and block the caller named, if any, and the calling client.
+What it returns is the reply, encoded by =json-serialize=, so an array
+is a vector.  An error it signals reaches the caller as the error
+=failed=, a call of an action not in the list as =unknown_action=, and a
+reply of more than =rexel-client-reply-max-bytes= (256 KiB) as
+=too_large=: a reply of about a megabyte makes the server drop the
+connection and every session attached on it.
+
+Each connection sends the label in its hello and declares the actions
+once welcomed.  After a change to either, =rexel-client-actions-update=
+sets both on the open connections.  The server keeps the actions
+declared last when told of none.
+
+A package that offers actions reaches the servers with the functions
+below; CONN is a connection.
+
+| Function                                                      | Returns                                                                                                                                                                                    |
+|---------------------------------------------------------------+--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| =(rexel-connections)=                                         | The open connections the servers have welcomed.                                                                                                                                            |
+| =(rexel-connection-host CONN)=                                | The label of CONN's server, as =rexel-host= gives it.                                                                                                                                      |
+| =(rexel-connection-ready-p CONN)=                             | Non-nil while CONN is open and welcomed.                                                                                                                                                   |
+| =(rexel-request CONN METHOD PAYLOAD CALLBACK)=                | Calls METHOD of Rex's control API; CALLBACK receives the result and the error, one of them =nil=.                                                                                          |
+| =(rexel-request-in-session CONN SID METHOD PAYLOAD CALLBACK)= | Like =rexel-request= for a request about session SID, which the server takes only from an attached connection; attaches CONN if needed and leaves it attached until the connection closes. |
+| =(rexel-show-block CONN SESSION-ID BLOCK-ID)=                 | Shows the block in the selected window, attaching CONN to its session first if needed; returns the buffer, or =nil= when it attaches.                                                      |
+
 * Customization
 
 | Option                                | Default                    | Meaning                                                      |
@@ -644,6 +697,8 @@ the blocks of a session that is detached or destroyed (=kill-buffer-hook=).
 | =rexel-port-forward-new-ports=        | =message=                  | A block's new port: =message=, =t= to forward it or =nil=    |
 | =rexel-port-forward-when-port-closes= | =remember=                 | A forward whose port closed: =remember=, =close= or =keep=   |
 | =rexel-port-forward-links=            | =t=                        | Open links to localhost through a forward                    |
+| =rexel-client-label=                  | =nil=                      | Names this Emacs to Rex clients, see [[*Client actions][Client actions]]          |
+| =rexel-client-reply-max-bytes=        | =262144=                   | Most bytes of JSON in the reply to a client action           |
 | =rexel-prefix-key=                    | ="C-c C-r"=                | Prefix for =rexel-prefix-map= in block buffers               |
 | =rexel-autostart-server=              | =t=                        | Start a missing server here or over ssh: =t=, =ask= or =nil= |
 | =rexel-program=                       | ="rex"=                    | The Rex command-line program                                 |

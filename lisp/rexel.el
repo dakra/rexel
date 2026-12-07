@@ -178,6 +178,24 @@ another Rex client.  A session with a block outside of every tab is not
 empty.  With nil the session stays on the server without a tab."
   :type 'boolean)
 
+(defcustom rexel-client-label nil
+  "Label the Rex servers show for this Emacs, or nil for none.
+A string, or a function of no arguments that returns one.  A connection
+sends it in its hello, so the label lasts across reconnects; after a
+change, `rexel-client-actions-update' sets it on the open connections.
+Rex's command line names a client by its label, as in \"rex -C LABEL do
+ACTION\"."
+  :type '(choice (const :tag "None" nil)
+                 (string :tag "Label")
+                 (function :tag "Function returning a label")))
+
+(defcustom rexel-client-reply-max-bytes 262144
+  "Most bytes of JSON the reply to a call of a client action may take.
+A larger reply is not sent: the caller gets the error \"too_large\"
+instead, as a reply of about a megabyte makes the server drop the
+connection and every session attached on it.  See `rexel-client-actions'."
+  :type 'natnum)
+
 (defvar rexel-prefix-map)
 (defvar rexel-block-mode-map)
 
@@ -702,7 +720,9 @@ Without the forward, dial the endpoints CONN has not tried yet."
                           `((reconnect_token . ,(rexel--conn-token conn))))
                       (client . ((kind . "other")
                                  (name . "rexel")
-                                 (version . ,(or rexel--version "unknown")))))))
+                                 (version . ,(or rexel--version "unknown"))
+                                 ,@(when-let* ((label (rexel--client-label)))
+                                     `((label . ,label))))))))
 
 (defun rexel--on-dial-close (conn)
   "Handle the close of CONN's control connection.
@@ -782,6 +802,10 @@ Return non-nil if there were any."
                ;; unless another connection uses them.
                (rexel--stop-ssh
                 (remove (rexel--conn-endpoint conn) (rexel--conn-endpoints conn)))
+               ;; A new client has no actions, and a resumed one those of
+               ;; before `rexel-client-actions' may have changed.
+               (with-demoted-errors "rexel: client.keymap: %S"
+                 (rexel--declare-actions conn))
                (if (not (rexel--conn-delay conn))
                    (when-let* ((host (rexel--conn-host conn)))
                      (message "rexel: connected to %s" host))
@@ -939,7 +963,123 @@ response or repeat a change the view already has."
             (rexel--on-block-event conn inner-payload))
            ("session_destroyed" (rexel--forget-session conn sid)))))
       ("session_destroyed"
-       (rexel--forget-session conn (alist-get 'session_id payload))))))
+       (rexel--forget-session conn (alist-get 'session_id payload)))
+      ("client_perform_requested"
+       (rexel--perform conn payload)))))
+
+
+;;; Client actions
+
+(defvar rexel-client-actions nil
+  "Actions this Emacs offers to Rex clients, such as Rex's command line.
+Each is a plist (:name NAME :title TITLE :description DESCRIPTION
+:args SCHEMA :function FUNCTION).  NAME is the action's name, as in
+\"rex -C LABEL do NAME\" (see `rexel-client-label'), TITLE and
+DESCRIPTION say what it does, and SCHEMA is the JSON Schema of its
+arguments as an alist `json-serialize' encodes.  DESCRIPTION and SCHEMA
+are optional.
+
+A call runs FUNCTION with two arguments, ARGS and CALL.  ARGS are the
+call's arguments as parsed JSON: objects are alists with symbol keys,
+arrays vectors, and null and false nil.  CALL is an alist with the keys
+`conn' (the server connection, see `rexel-request'), `call_id',
+`action', `origin', `session_id' and `block_id' (those the caller named,
+unchecked by the server, or nil) and `requester' (the calling client).
+The value FUNCTION returns, encoded by `json-serialize', is the reply.
+A FUNCTION that signals answers the error \"failed\" with the error's
+message, and a value larger than `rexel-client-reply-max-bytes' the
+error \"too_large\".
+
+Every connection declares the actions when it is welcomed.  After a
+change, `rexel-client-actions-update' declares them on the open ones.")
+
+(defun rexel--client-label ()
+  "Return the label of `rexel-client-label', or nil.
+A function that signals or returns anything but a non-empty string
+gives nil."
+  (let ((label (if (functionp rexel-client-label)
+                   ;; An error would keep the hello from being sent.
+                   (with-demoted-errors "rexel: rexel-client-label: %S"
+                     (funcall rexel-client-label))
+                 rexel-client-label)))
+    (and (stringp label) (not (string-empty-p label)) label)))
+
+(defun rexel--action-declaration (spec)
+  "Return the `client.keymap' entry that declares the action SPEC."
+  (let ((name (plist-get spec :name)))
+    `((name . ,name)
+      (title . ,(or (plist-get spec :title) name))
+      (kind . "client")
+      ,@(when-let* ((description (plist-get spec :description)))
+          `((description . ,description)))
+      ,@(when-let* ((args (plist-get spec :args)))
+          `((args . ,args))))))
+
+(defun rexel--declare-actions (conn)
+  "Declare `rexel-client-actions' on CONN, unless there are none.
+The server keeps the actions declared last when told of none."
+  (when rexel-client-actions
+    (rexel--request
+     conn "client.keymap"
+     `((actions . ,(vconcat (mapcar #'rexel--action-declaration
+                                    rexel-client-actions)))))))
+
+(defun rexel-client-actions-update ()
+  "Set the client label and declare the client actions on the connections.
+Each open connection gets `rexel-client-label', when it gives one, and
+`rexel-client-actions'.  Call this after changing either; a connection
+opened later sends both itself."
+  (let ((label (rexel--client-label)))
+    (dolist (conn (rexel-connections))
+      (when label
+        (rexel--request conn "client.set_label" `((label . ,label))))
+      (rexel--declare-actions conn))))
+
+(defun rexel--reply-error (conn call-id action code text)
+  "Answer the call CALL-ID of ACTION on CONN with the error CODE and TEXT.
+Say so in the echo area too."
+  (message "rexel: %s: %s (%s)" action text code)
+  (rexel--request conn "client.reply"
+                  `((call_id . ,call-id)
+                    (error . ((code . ,code) (message . ,text))))))
+
+(defun rexel--perform (conn request)
+  "Answer REQUEST, a call of a client action received on CONN.
+Call the function of the action in `rexel-client-actions' REQUEST names
+and reply with its value, or with an error."
+  (let* ((call-id (alist-get 'call_id request))
+         (name (alist-get 'action request))
+         (spec (seq-find (lambda (spec) (equal (plist-get spec :name) name))
+                         rexel-client-actions))
+         (call `((conn . ,conn)
+                 (call_id . ,call-id)
+                 (action . ,name)
+                 (origin . ,(alist-get 'origin request))
+                 (session_id . ,(alist-get 'session_id request))
+                 (block_id . ,(alist-get 'block_id request))
+                 (requester . ,(alist-get 'requester request))))
+         ;; The reply and its size, or the message of an error, also of
+         ;; a value `json-serialize' cannot encode.
+         (answer
+          (and spec
+               (condition-case err
+                   (let ((reply `((call_id . ,call-id)
+                                  (result . ,(funcall (plist-get spec :function)
+                                                      (alist-get 'args request)
+                                                      call)))))
+                     (cons reply (string-bytes (json-serialize reply))))
+                 (error (error-message-string err))))))
+    (cond
+     ((not spec)
+      (rexel--reply-error conn call-id name "unknown_action"
+                          (format "No action %s" name)))
+     ((stringp answer)
+      (rexel--reply-error conn call-id name "failed" answer))
+     ((> (cdr answer) rexel-client-reply-max-bytes)
+      (rexel--reply-error conn call-id name "too_large"
+                          (format "The reply takes %d bytes, more than %d"
+                                  (cdr answer) rexel-client-reply-max-bytes)))
+     (t (rexel--request conn "client.reply" (car answer))))))
 
 
 ;;; Watched writes
@@ -2660,13 +2800,92 @@ without ending the stream."
   "Return the block buffers, most recently selected first."
   (seq-filter #'rexel-block-p (buffer-list)))
 
-(defun rexel-block-buffer (block-id)
+(defun rexel-block-buffer (block-id &optional conn)
   "Return the buffer of the block with ID BLOCK-ID, or nil.
 Of several, as for a server attached to at two addresses, return the
-most recently selected."
+most recently selected.  With CONN, one of `rexel-connections', return
+only the live buffer CONN streams the block into."
   (and block-id
-       (seq-find (lambda (buffer) (equal (rexel-block-id buffer) block-id))
-                 (buffer-list))))
+       (if conn
+           (let ((buffer (gethash block-id (rexel--conn-blocks conn))))
+             (and (buffer-live-p buffer) buffer))
+         (seq-find (lambda (buffer) (equal (rexel-block-id buffer) block-id))
+                   (buffer-list)))))
+
+(defun rexel-block-location (&optional buffer)
+  "Return (CONN SESSION-ID BLOCK-ID) for the block BUFFER shows, or nil.
+BUFFER defaults to the current buffer.  CONN is its server connection,
+for `rexel-request' and `rexel-show-block'.  Return nil for a buffer
+without a server connection, such as one whose connection closed."
+  (when-let* ((conn (rexel--buffer-value 'rexel--conn buffer))
+              (block-id (rexel-block-id buffer)))
+    (list conn (rexel-session-id buffer) block-id)))
+
+(defun rexel-connections ()
+  "Return the open server connections the servers have welcomed.
+Each is an object to pass to `rexel-request' and the other functions
+taking a connection; it stays the same while it is redialled.  A server
+connected to again after it was forgotten has a new one."
+  (seq-filter #'rexel--ready-p rexel--conns))
+
+(defun rexel-connection-host (conn)
+  "Return the label of the server of the connection CONN.
+The label is that of `rexel-hosts' or of Rex's own list of hosts, nil
+for the server found on this machine without either; see `rexel-host'."
+  (rexel--conn-host conn))
+
+(defun rexel-connection-ready-p (conn)
+  "Return non-nil when the connection CONN is open and welcomed.
+Only then does `rexel-request' reach its server."
+  (and (rexel--ready-p conn) t))
+
+(defun rexel-request (conn method payload &optional callback)
+  "Call METHOD of Rex's control API with PAYLOAD on the connection CONN.
+PAYLOAD is an alist `json-serialize' encodes, or nil for none.  CALLBACK
+receives the result and the error object, one of them nil, as parsed
+JSON: objects as alists with symbol keys, arrays as vectors, and null
+and false as nil.  Without CALLBACK an error is shown as a message.
+CONN must be ready, see `rexel-connection-ready-p'; a CALLBACK waiting
+when the connection drops is not called."
+  (rexel--request conn method payload callback))
+
+(defun rexel-request-in-session (conn sid method payload &optional callback)
+  "Call METHOD with PAYLOAD, a request about session SID, on CONN.
+CALLBACK receives the result and the error object as with
+`rexel-request'.  The server takes such requests only from a connection
+attached to the session, so when rexel holds no attachment of SID on
+CONN this sends `session.attach' first and leaves CONN attached: a
+detach could overtake a request sent after it.  The attachment lasts
+until the connection closes.  When the attach fails, CALLBACK gets that
+error and METHOD is not sent."
+  (if (or (assoc sid (rexel--conn-sessions conn))
+          (member sid (rexel--conn-attaching conn)))
+      (rexel--request conn method payload callback)
+    (let ((finish (or callback
+                      (lambda (_result err)
+                        (when err
+                          (message "rexel: %s: %s" method
+                                   (rexel--error-string err)))))))
+      (rexel--request
+       conn "session.attach" `((session_id . ,sid))
+       (lambda (_attached err)
+         (if err
+             (funcall finish nil err)
+           (rexel--request conn method payload finish)))))))
+
+(defun rexel-show-block (conn session-id block-id)
+  "Show block BLOCK-ID of session SESSION-ID on CONN in the selected window.
+When CONN has a live buffer for the block, show it and return it.
+Otherwise attach CONN to the session if it is not attached, show the
+block once the server answers, and return nil."
+  (if-let* ((buffer (rexel-block-buffer block-id conn)))
+      (pop-to-buffer buffer rexel--same-window)
+    (rexel--with-session
+     conn session-id
+     (lambda (_view)
+       (unless (rexel--pop-to-block conn block-id rexel--same-window)
+         (message "rexel: the Rex block is gone"))))
+    nil))
 
 
 ;;; Commands
