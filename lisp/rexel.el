@@ -843,7 +843,8 @@ reading until `rexel-attach' reuses them."
           ;; A password typed now would go nowhere.
           (ghostel-set-password-pid nil))))
     (unless (rexel--fail-waiters conn)
-      (message "rexel: control connection to %s closed" (rexel--conn-name conn)))))
+      (message "rexel: control connection to %s closed" (rexel--conn-name conn))))
+  (rexel--notify conn 'connection-closed nil))
 
 (defvar rexel--exit-timeout 1
   "Seconds an exiting Emacs waits for a connection to take its close frame.")
@@ -910,6 +911,19 @@ them then.  Wait up to `rexel--exit-timeout' seconds for the server's answers."
                   (< (float-time) end))
         (accept-process-output nil 0.05)))))
 
+(defvar rexel--event-functions nil
+  "Hook functions called with (CONN EVENT SID PAYLOAD) on session changes.
+EVENT is one of `view-applied', `session-view-changed', `block-closed',
+`session-destroyed', `session-forgotten', `process-changed' and
+`connection-closed'.  PAYLOAD is an alist or nil.")
+
+(defun rexel--notify (conn event sid &optional payload)
+  "Call `rexel--event-functions' with CONN, EVENT, SID and PAYLOAD.
+Errors are demoted so listeners cannot disrupt event handling."
+  (dolist (fn rexel--event-functions)
+    (with-demoted-errors "rexel: rexel--event-functions: %S"
+      (funcall fn conn event sid payload))))
+
 (defun rexel--on-event (conn event)
   "Handle EVENT received on CONN.
 Handlers must tolerate events that arrive before the `session.attach'
@@ -931,15 +945,21 @@ response or repeat a change the view already has."
               (rexel--discard-buffer buf))
             (rexel--forward-block-closed conn (alist-get 'block_id inner-payload))
             (when rexel-destroy-empty-sessions
-              (rexel--destroy-if-empty conn sid)))
+              (rexel--destroy-if-empty conn sid))
+            (rexel--notify conn 'block-closed sid inner-payload))
            ("session_view_changed"
             (when (assoc sid (rexel--conn-sessions conn))
-              (rexel--schedule-view-refresh conn sid)))
+              (rexel--schedule-view-refresh conn sid))
+            (rexel--notify conn 'session-view-changed sid inner-payload))
            ("block_event"
             (rexel--on-block-event conn inner-payload))
-           ("session_destroyed" (rexel--forget-session conn sid)))))
+           ("session_destroyed"
+            (rexel--forget-session conn sid)
+            (rexel--notify conn 'session-destroyed sid inner-payload)))))
       ("session_destroyed"
-       (rexel--forget-session conn (alist-get 'session_id payload))))))
+       (let ((sid (alist-get 'session_id payload)))
+         (rexel--forget-session conn sid)
+         (rexel--notify conn 'session-destroyed sid payload))))))
 
 
 ;;; Watched writes
@@ -1370,20 +1390,30 @@ block that is not number 1 in its tab gets its number too, as in 2.3."
           ((string-prefix-p home dir) (concat "~/" (substring dir (length home))))
           (t dir))))
 
+(defun rexel--process-program (process)
+  "Return the foreground program base name from `terminal.process' PROCESS.
+Return nil when PROCESS is nil or before the block's shell has started."
+  (when-let* ((fg (alist-get 'foreground process))
+              (program (seq-some (lambda (key) (alist-get key fg))
+                                 '(script argv0 name)))
+              ((not (member (alist-get 'name fg) '(nil "login" "rex")))))
+    (string-remove-prefix "-" (file-name-nondirectory program))))
+
 (defun rexel--block-description (block process)
   "Describe BLOCK by the foreground program and directory in PROCESS.
 PROCESS is a `terminal.process' report, or nil; without one, or before
 the block's shell started, BLOCK's label describes it.  The program is
 named by the base name of the first of its script, argv0 and name."
-  (let* ((fg (alist-get 'foreground process))
-         (program (seq-some (lambda (key) (alist-get key fg)) '(script argv0 name)))
-         (cwd (alist-get 'cwd fg)))
-    (if (or (null program) (member (alist-get 'name fg) '(nil "login" "rex")))
+  (let ((program (rexel--process-program process))
+        (cwd (alist-get 'cwd (alist-get 'foreground process))))
+    (if (null program)
         (let ((label (alist-get 'label block)))
           (if (member label '(nil "")) "block" label))
-      (concat (string-remove-prefix "-" (file-name-nondirectory program))
+      (concat program
               (when cwd
-                (concat " in " (rexel--home-relative cwd (alist-get 'home process))))))))
+                (concat " in "
+                        (rexel--home-relative cwd
+                                              (alist-get 'home process))))))))
 
 (defun rexel--attach-choices (view processes numbers)
   "Return VIEW's terminal blocks and tabs as (NAME . CHOICE).
@@ -1589,7 +1619,8 @@ Without a focused terminal block, pop to VIEW's first terminal block."
         (rexel--conn-attaching conn) (delete sid (rexel--conn-attaching conn))
         (rexel--conn-held conn) (seq-remove (lambda (held) (equal sid (cdr held)))
                                             (rexel--conn-held conn)))
-  (mapc #'rexel--discard-buffer (rexel--session-buffers sid)))
+  (mapc #'rexel--discard-buffer (rexel--session-buffers sid))
+  (rexel--notify conn 'session-forgotten sid))
 
 (defun rexel--destroy-if-empty (conn sid)
   "Destroy session SID on CONN if it is attached and holds no block.
@@ -1666,7 +1697,8 @@ one being moved neither gets nor loses one."
                         ((buffer-live-p buf)))
               (with-current-buffer buf
                 (setq rexel--block-name name)
-                (ghostel-update-buffer-name)))))))))
+                (ghostel-update-buffer-name)))))
+        (rexel--notify conn 'view-applied sid view)))))
 
 (defun rexel--annotation ()
   "Return the state of this block's stream unless it is live.
@@ -1964,7 +1996,10 @@ tunnel's `connection_requested' event names a connection it accepted."
                    ((buffer-live-p buf)))
          (with-current-buffer buf
            (pcase name
-             ("process_changed" (rexel--on-process-changed conn event))
+             ("process_changed"
+              (rexel--on-process-changed conn event)
+              (rexel--notify conn 'process-changed rexel--session-id
+                             (cons (cons 'block_id bid) event)))
              ("ports_changed" (rexel--ports-update event))))))
       ((pred (equal rexel--tunnel-creator))
        (when (equal name "connection_requested")
@@ -3076,6 +3111,14 @@ A session without a terminal gets a new tab."
   (interactive "P")
   (rexel--open-session (rexel--default-session arg) arg))
 
+(defun rexel--rename-session (conn sid label &optional callback)
+  "Label session SID on CONN with LABEL.
+A nil or empty LABEL restores the label the server chose.  CALLBACK is
+passed to `rexel--request'."
+  (rexel--request conn "session.set_label"
+                  `((session_id . ,sid) (label . ,(or label "")))
+                  callback))
+
 (defun rexel-rename-session (label)
   "Label the current block's session LABEL.
 A nil or empty LABEL restores the label the server chose."
@@ -3087,8 +3130,7 @@ A nil or empty LABEL restores the label the server chose."
                                    (rexel--conn-sessions rexel--conn)
                                    nil nil #'equal)))))
   (rexel--ensure-block-buffer-context)
-  (rexel--request rexel--conn "session.set_label"
-                  `((session_id . ,rexel--session-id) (label . ,(or label "")))))
+  (rexel--rename-session rexel--conn rexel--session-id label))
 
 (defun rexel-detach ()
   "Detach from the current buffer's session and kill its block buffers."

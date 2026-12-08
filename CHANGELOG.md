@@ -4,6 +4,11 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Added
+- `rexel-list` (in `rexel-list.el`) displays Rex hosts, sessions and
+  terminal blocks in a `special-mode` list buffer, updated incrementally
+  from server events.
+
 ## [0.7.0] — 2026-11-30
 
 ### Added
