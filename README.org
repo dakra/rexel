@@ -381,6 +381,35 @@ line reads =[Sized by another client 183x138]= with the size that client
 gave it, and =mouse-1= on that takes the block too.  The notice is part of
 =mode-line-misc-info=.
 
+* Session list
+
+=M-x rexel-list= (in =rexel-list.el=) opens a =*Rex*= buffer listing known
+hosts, their sessions (attached and detached) and each session's terminal
+blocks.  This machine's server connects automatically when live; remote
+hosts connect on demand when activated, unless
+=rexel-list-auto-connect-hosts= names them.
+
+The buffer is an ordinary =special-mode= buffer; =display-buffer-alist=
+places it wherever you like, for example as a persistent side window:
+
+#+begin_src emacs-lisp
+(add-to-list 'display-buffer-alist
+             '("\\`\\*Rex\\*\\'"
+               (display-buffer-in-side-window)
+               (side . left)
+               (slot . -1)
+               (window-width . 32)
+               (dedicated . t)
+               (window-parameters . ((no-delete-other-windows . t)))))
+#+end_src
+
+In =*Rex*=, =RET= (or clicking a button) connects an offline host,
+toggles a connected host or session, or pops to a block (attaching its
+session first when detached); =c= / =+= opens a tab, =N= creates a
+session, =d= detaches, =$=/=x=/=K= rename, close and destroy, =g= reverts
+and =q= quits.  From any buffer, =M-x rexel-list-jump= and
+=M-x rexel-list-jump-session= switch via =completing-read=.
+
 * Consult and Embark
 
 Block buffers are ghostel buffers, so the buffer pickers list them.

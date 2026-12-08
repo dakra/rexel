@@ -910,6 +910,11 @@ them then.  Wait up to `rexel--exit-timeout' seconds for the server's answers."
                   (< (float-time) end))
         (accept-process-output nil 0.05)))))
 
+(defvar rexel--event-functions nil
+  "Hook functions called with (CONN EVENT SID PAYLOAD) on session changes.
+EVENT is one of `view-applied', `session-view-changed', `block-closed',
+`session-destroyed', `session-forgotten' and `process-changed'.")
+
 (defun rexel--on-event (conn event)
   "Handle EVENT received on CONN.
 Handlers must tolerate events that arrive before the `session.attach'
@@ -931,15 +936,25 @@ response or repeat a change the view already has."
               (rexel--discard-buffer buf))
             (rexel--forward-block-closed conn (alist-get 'block_id inner-payload))
             (when rexel-destroy-empty-sessions
-              (rexel--destroy-if-empty conn sid)))
+              (rexel--destroy-if-empty conn sid))
+            (run-hook-with-args 'rexel--event-functions
+                                conn 'block-closed sid inner-payload))
            ("session_view_changed"
             (when (assoc sid (rexel--conn-sessions conn))
-              (rexel--schedule-view-refresh conn sid)))
+              (rexel--schedule-view-refresh conn sid))
+            (run-hook-with-args 'rexel--event-functions
+                                conn 'session-view-changed sid inner-payload))
            ("block_event"
             (rexel--on-block-event conn inner-payload))
-           ("session_destroyed" (rexel--forget-session conn sid)))))
+           ("session_destroyed"
+            (rexel--forget-session conn sid)
+            (run-hook-with-args 'rexel--event-functions
+                                conn 'session-destroyed sid inner-payload)))))
       ("session_destroyed"
-       (rexel--forget-session conn (alist-get 'session_id payload))))))
+       (let ((sid (alist-get 'session_id payload)))
+         (rexel--forget-session conn sid)
+         (run-hook-with-args 'rexel--event-functions
+                             conn 'session-destroyed sid payload))))))
 
 
 ;;; Watched writes
@@ -1589,7 +1604,8 @@ Without a focused terminal block, pop to VIEW's first terminal block."
         (rexel--conn-attaching conn) (delete sid (rexel--conn-attaching conn))
         (rexel--conn-held conn) (seq-remove (lambda (held) (equal sid (cdr held)))
                                             (rexel--conn-held conn)))
-  (mapc #'rexel--discard-buffer (rexel--session-buffers sid)))
+  (mapc #'rexel--discard-buffer (rexel--session-buffers sid))
+  (run-hook-with-args 'rexel--event-functions conn 'session-forgotten sid nil))
 
 (defun rexel--destroy-if-empty (conn sid)
   "Destroy session SID on CONN if it is attached and holds no block.
@@ -1666,7 +1682,9 @@ one being moved neither gets nor loses one."
                         ((buffer-live-p buf)))
               (with-current-buffer buf
                 (setq rexel--block-name name)
-                (ghostel-update-buffer-name)))))))))
+                (ghostel-update-buffer-name)))))
+        (run-hook-with-args 'rexel--event-functions
+                            conn 'view-applied sid view)))))
 
 (defun rexel--annotation ()
   "Return the state of this block's stream unless it is live.
@@ -1964,7 +1982,11 @@ tunnel's `connection_requested' event names a connection it accepted."
                    ((buffer-live-p buf)))
          (with-current-buffer buf
            (pcase name
-             ("process_changed" (rexel--on-process-changed conn event))
+             ("process_changed"
+              (rexel--on-process-changed conn event)
+              (run-hook-with-args 'rexel--event-functions
+                                  conn 'process-changed rexel--session-id
+                                  (cons bid event)))
              ("ports_changed" (rexel--ports-update event))))))
       ((pred (equal rexel--tunnel-creator))
        (when (equal name "connection_requested")
@@ -3076,6 +3098,14 @@ A session without a terminal gets a new tab."
   (interactive "P")
   (rexel--open-session (rexel--default-session arg) arg))
 
+(defun rexel--rename-session (conn sid label &optional callback)
+  "Label session SID on CONN with LABEL.
+A nil or empty LABEL restores the label the server chose.  CALLBACK is
+passed to `rexel--request'."
+  (rexel--request conn "session.set_label"
+                  `((session_id . ,sid) (label . ,(or label "")))
+                  callback))
+
 (defun rexel-rename-session (label)
   "Label the current block's session LABEL.
 A nil or empty LABEL restores the label the server chose."
@@ -3087,8 +3117,7 @@ A nil or empty LABEL restores the label the server chose."
                                    (rexel--conn-sessions rexel--conn)
                                    nil nil #'equal)))))
   (rexel--ensure-block-buffer-context)
-  (rexel--request rexel--conn "session.set_label"
-                  `((session_id . ,rexel--session-id) (label . ,(or label "")))))
+  (rexel--rename-session rexel--conn rexel--session-id label))
 
 (defun rexel-detach ()
   "Detach from the current buffer's session and kill its block buffers."
