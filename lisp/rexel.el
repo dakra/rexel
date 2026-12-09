@@ -321,23 +321,32 @@ used for, see `rexel--connect-directory'."
   (let ((case-fold-search nil))
     (string-match-p "\\`https?://" endpoint)))
 
+(defun rexel--unix-sockets-p ()
+  "Return non-nil if this Emacs can connect to a Unix socket.
+Emacs on Windows cannot, so neither a socket path nor an ssh:// address,
+whose forward is a socket, works there."
+  (featurep 'make-network-process '(:family local)))
+
 (defun rexel--normalize-endpoint (address)
   "Return the server ADDRESS as a socket path or an http, https or ssh URL.
 A unix:// URL or an absolute file name gives the socket path; an
 address without a scheme gives an https URL; an ssh:// URL stays one.
 Return nil for anything else, such as another scheme or an http URL
-with user information or a query."
+with user information or a query, and for a socket path or ssh:// URL
+when `rexel--unix-sockets-p' says Emacs cannot use one."
   (let ((case-fold-search t)
         (host-and-path "\\([^/@?#[:space:]]+\\(?:/[^?#[:space:]]*\\)?\\)\\'"))
     (cond ((not (stringp address)) nil)
           ((string-match "\\`unix://\\(.*\\)\\'" address)
            (let ((path (url-unhex-string (match-string 1 address))))
-             (and (file-name-absolute-p path) path)))
+             (and (file-name-absolute-p path) (rexel--unix-sockets-p) path)))
           ((string-match "\\`ssh://\\([^/?#[:space:]]+\\)\\(/[^?#]*\\)?\\'" address)
            (let ((path (match-string 2 address)))
-             (concat "ssh://" (match-string 1 address)
-                     (and path (not (equal path "/")) path))))
-          ((file-name-absolute-p address) (expand-file-name address))
+             (and (rexel--unix-sockets-p)
+                  (concat "ssh://" (match-string 1 address)
+                          (and path (not (equal path "/")) path)))))
+          ((file-name-absolute-p address)
+           (and (rexel--unix-sockets-p) (expand-file-name address)))
           ((or (string-match (concat "\\`\\(https?\\)://" host-and-path) address)
                (and (not (string-search "://" address))
                     (string-match (concat "\\`\\(\\)" host-and-path) address)))
@@ -405,6 +414,7 @@ address are left out."
          (local (cond (unix (rexel--normalize-endpoint status))
                       ((and rexel-local-endpoint (not unix))
                        (rexel--local-endpoint))
+                      ((not (rexel--unix-sockets-p)) nil)
                       ((eq system-type 'darwin)
                        (expand-file-name "~/Library/Application Support/rex/server.sock"))
                       (t "/run/rex/server.sock")))

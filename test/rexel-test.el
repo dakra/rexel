@@ -313,6 +313,7 @@
         (let ((local (make-temp-file "rexel")))
           (unwind-protect
               (cl-letf (((symbol-function 'rexel--socket-live-p) #'file-exists-p)
+                        ((symbol-function 'rexel--unix-sockets-p) (lambda () t))
                         ((symbol-function 'rexel--rex-json)
                          (lambda (&rest args)
                            (if (equal (car args) "server")
@@ -372,6 +373,19 @@
     (should (rexel--network-endpoint-p "https://h")))
   (let ((case-fold-search t))
     (should-not (rexel--network-endpoint-p "HTTPS://h"))))
+
+(ert-deftest rexel-test-normalize-endpoint-without-unix-sockets ()
+  "Where Emacs cannot use a Unix socket, as on Windows, socket paths and
+ssh:// addresses are unusable, and a TRAMP directory implies no ssh server."
+  (cl-letf (((symbol-function 'rexel--unix-sockets-p) #'ignore))
+    (dolist (address '("unix:///tmp/rex.sock" "/tmp/rex.sock" "ssh://devbox"
+                       "ssh://me@devbox:2222/run/rex.sock"))
+      (should-not (rexel--normalize-endpoint address)))
+    (should (equal '("https://studio.ts.net" "https://studio.ts.net:7297")
+                   (rexel--endpoints '("ssh://studio" "studio.ts.net"))))
+    (should-not (rexel--ssh-tramp-endpoint "/ssh:devbox:/srv/")))
+  (cl-letf (((symbol-function 'rexel--unix-sockets-p) (lambda () t)))
+    (should (equal "ssh://devbox" (rexel--ssh-tramp-endpoint "/ssh:devbox:/srv/")))))
 
 (ert-deftest rexel-test-endpoints-add-default-port ()
   (pcase-dolist (`(,addresses . ,endpoints)

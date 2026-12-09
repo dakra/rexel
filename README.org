@@ -183,7 +183,8 @@ have Rex start it at sign-in instead, run =rex server install --user --
 your rights.  Use it on a machine you alone use, or reach the server over
 Tailscale as in [[*Without =rex= on this machine][Without =rex= on this machine]] instead.  Unix sockets are not an
 option: Emacs on Windows cannot connect to them, so ssh addresses that
-forward a socket do not work either.
+forward a socket do not work either.  Rexel leaves both kinds of address
+out there, and a TRAMP directory needs a server in =rexel-tramp-hosts=.
 
 * Sessions
 
