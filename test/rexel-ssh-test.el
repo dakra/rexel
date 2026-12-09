@@ -203,6 +203,64 @@ It prints a greeting first, as a shell's startup files can.")
         (should (equal (list failure) told))
         (should-not rexel--ssh-forwards)))))
 
+(ert-deftest rexel-test-ssh-forward-merges-stderr ()
+  "A forwarding ssh shares one pipe for stdout and stderr.
+When `ssh -N' redirects stdout to /dev/null while staying alive, stderr keeps
+the pipe write end open so Emacs does not see a premature EOF on stdout,
+and what ssh writes to stderr still becomes the forward's error."
+  (let (stderr-props)
+    (rexel-test--with-ssh
+        (lambda (args)
+          (if (member "-L" args)
+              "exec >/dev/null; echo 'Warning: Permanently added devbox' >&2; sleep 30"
+            (concat "echo 'Warning: host key' >&2; " rexel-test--status-script)))
+      (let ((orig-make (symbol-function 'make-process)))
+        (cl-letf (((symbol-function 'make-process)
+                   (lambda (&rest props)
+                     (let ((cmd (plist-get props :command)))
+                       (when (equal (car cmd) "ssh")
+                         (push (cons (if (member "-L" cmd) 'forward 'find)
+                                     (plist-get props :stderr))
+                               stderr-props)))
+                     (apply orig-make props))))
+          (let ((endpoint "ssh://devbox")
+                told)
+            (rexel--ssh-open endpoint (lambda (failure) (setq told (list failure))))
+            (should (rexel-test--until (lambda () (= 2 (length rexel-test--ssh-runs)))))
+            (should (alist-get 'find stderr-props))
+            (should-not (alist-get 'forward stderr-props))
+            (let ((ssh (cdr (assoc endpoint rexel--ssh-forwards))))
+              (should (rexel-test--until
+                       (lambda ()
+                         (equal "Warning: Permanently added devbox" (rexel--ssh-error ssh)))))
+              (rexel-test--ssh-listen endpoint)
+              (should (rexel-test--until (lambda () told)))
+              (should (equal '(nil) told))
+              (should (process-live-p (rexel--ssh-process ssh))))))))))
+
+(ert-deftest rexel-test-ssh-forward-exits-at-once ()
+  "A forwarding ssh that exits at once fails the forward with its last line.
+The line is still in the pipe, behind others, when Emacs sees ssh exit."
+  (let ((read-process-output-max 64))
+    (rexel-test--with-ssh
+        (lambda (_args)
+          (concat "exec >/dev/null; "
+                  "for i in 1 2 3 4 5 6 7 8; do echo \"debug1: line $i of what ssh says\" >&2; done; "
+                  "echo 'ssh: connect to host devbox port 22: Connection refused' >&2; exit 255"))
+      (let ((endpoint "ssh://devbox/run/rex.sock")
+            told)
+        (rexel--ssh-open endpoint (lambda (failure) (setq told (list failure))))
+        ;; ssh exits before Emacs reads any of it: `process-live-p' reads
+        ;; no output.
+        (let ((process (rexel--ssh-process (cdr (assoc endpoint rexel--ssh-forwards))))
+              (end (+ (float-time) 5)))
+          (should (processp process))
+          (while (and (process-live-p process) (< (float-time) end)))
+          (should-not (process-live-p process)))
+        (should (rexel-test--until (lambda () told)))
+        (should (equal '("ssh: connect to host devbox port 22: Connection refused") told))
+        (should-not rexel--ssh-forwards)))))
+
 (ert-deftest rexel-test-ssh-timeout ()
   "ssh that does not forward in time is stopped."
   (let ((rexel--ssh-timeout 0.2))
@@ -314,6 +372,24 @@ It prints a greeting first, as a shell's startup files can.")
       (should (< (- (float-time) start) 5))
       (should (string-prefix-p "unix_listener: cannot bind" (car told)))
       (should-not rexel--ssh-forwards))))
+
+(ert-deftest rexel-test-ssh-cannot-make-the-socket-then-more ()
+  "The lines ssh writes after failing to make the socket are not its error."
+  (rexel-test--with-ssh
+      (lambda (args)
+        (let ((socket (car (split-string (cadr (member "-L" args)) ":"))))
+          (format (concat "exec >/dev/null; printf '%%s\\n' "
+                          "'unix_listener: cannot bind to path %s: Read-only file system' "
+                          "'debug1: one more line' 'debug1: and another' >&2; sleep 30")
+                  socket)))
+    (let ((endpoint "ssh://devbox/run/rex.sock")
+          told)
+      (rexel--ssh-open endpoint (lambda (failure) (setq told (list failure))))
+      (let ((ssh (cdr (assoc endpoint rexel--ssh-forwards))))
+        (should (rexel-test--until (lambda () told)))
+        (should (string-prefix-p "unix_listener: cannot bind" (car told)))
+        (should (equal (car told) (rexel--ssh-error ssh)))
+        (should-not rexel--ssh-forwards)))))
 
 (ert-deftest rexel-test-ssh-stale-spares-a-busy-link ()
   "While a connection through the same ssh is written to, ssh is left running."
