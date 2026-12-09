@@ -163,12 +163,14 @@ with a message saying why ssh does not forward it."
      ((rexel--ssh-ready ssh) (run-at-time 0 nil callback nil))
      (t (push callback (rexel--ssh-waiters ssh))))))
 
-(defun rexel--ssh-run (ssh destination args on-exit)
+(defun rexel--ssh-run (ssh destination args on-exit &optional merge-stderr)
   "Run ssh with ARGS as the process of the forward SSH.
 Call ON-EXIT with its exit status and output.  Each line ssh writes to its
-standard error becomes SSH's ERROR in turn.  The process has
-`rexel--ssh-timeout' seconds to reach DESTINATION and do its part, and
-a process that cannot start fails the forward."
+standard error becomes SSH's ERROR in turn.  When MERGE-STDERR is non-nil,
+standard output and standard error share one pipe so closing stdout alone
+does not leave an EOF pipe open while ssh keeps running.  The process has
+`rexel--ssh-timeout' seconds to reach DESTINATION and do its part, and a
+process that cannot start fails the forward."
   (setf (rexel--ssh-error ssh) nil
         (rexel--ssh-timer ssh)
         (run-at-time rexel--ssh-timeout nil
@@ -182,38 +184,50 @@ a process that cannot start fails the forward."
                       (list "-o" (format "ConnectTimeout=%d" rexel--connect-timeout))
                       args))
         (out nil) (partial "") (done nil) proc err)
-    (let ((finish
+    (let ((err-filter
+           (lambda (_ text)
+             (let ((lines (split-string (concat partial text) "\r?\n")))
+               (setq partial (car (last lines)))
+               (dolist (line (butlast lines))
+                 (unless (string-empty-p (string-trim line))
+                   (setf (rexel--ssh-error ssh) (string-trim line))
+                   ;; ssh cannot make the socket.
+                   (when (and (not (rexel--ssh-ready ssh))
+                              (string-search (rexel--ssh-socket ssh) line))
+                     (rexel--ssh-finish ssh (string-trim line))))))))
+          (finish
            (lambda (&rest _)
              ;; ssh can exit before or after its standard error ends.
              (when (and proc (not done)
-                        (not (process-live-p proc)) (not (process-live-p err)))
+                        (not (process-live-p proc))
+                        (not (and err (process-live-p err))))
                (setq done t)
                (cancel-timer (rexel--ssh-timer ssh))
                (unless (string-empty-p (string-trim partial))
                  (setf (rexel--ssh-error ssh) (string-trim partial)))
-               (delete-process err)
+               (when err (delete-process err))
                (when (rexel--ssh-current-p ssh)
                  (funcall on-exit (process-exit-status proc)
                           (apply #'concat (nreverse out))))))))
       (condition-case e
-          (setq err (make-pipe-process
-                     :name "rexel ssh stderr" :buffer nil :noquery t :coding 'utf-8
-                     :filter (lambda (_ text)
-                               (let ((lines (split-string (concat partial text) "\r?\n")))
-                                 (setq partial (car (last lines)))
-                                 (dolist (line (butlast lines))
-                                   (unless (string-empty-p (string-trim line))
-                                     (setf (rexel--ssh-error ssh) (string-trim line))
-                                     ;; ssh cannot make the socket.
-                                     (when (and (not (rexel--ssh-ready ssh))
-                                                (string-search (rexel--ssh-socket ssh) line))
-                                       (rexel--ssh-finish ssh (string-trim line)))))))
-                     :sentinel finish)
-                proc (make-process
-                      :name "rexel ssh" :command (cons "ssh" args)
-                      :connection-type 'pipe :noquery t :coding 'utf-8 :stderr err
-                      :filter (lambda (_ text) (push text out))
-                      :sentinel finish))
+          (if merge-stderr
+              ;; `ssh -N' redirects stdout to /dev/null while staying alive.
+              ;; Merging stderr avoids an orphaned stdout pipe at permanent
+              ;; EOF, which causes a 100% CPU `pselect' spin on macOS NS.
+              (setq proc (make-process
+                          :name "rexel ssh" :command (cons "ssh" args)
+                          :connection-type 'pipe :noquery t :coding 'utf-8
+                          :filter err-filter
+                          :sentinel finish))
+            (setq err (make-pipe-process
+                       :name "rexel ssh stderr" :buffer nil :noquery t :coding 'utf-8
+                       :filter err-filter
+                       :sentinel finish)
+                  proc (make-process
+                        :name "rexel ssh" :command (cons "ssh" args)
+                        :connection-type 'pipe :noquery t :coding 'utf-8 :stderr err
+                        :filter (lambda (_ text) (push text out))
+                        :sentinel finish)))
         (error (when err (delete-process err))
                (rexel--ssh-finish ssh (error-message-string e))))
       (setf (rexel--ssh-process ssh) proc))))
@@ -281,7 +295,8 @@ The forward SSH is ready once ssh has logged in and made the socket."
            "-o" "StreamLocalBindMask=0177" "-L" (concat socket ":" path)
            "--" destination)
      (lambda (status _output)
-       (rexel--ssh-finish ssh (rexel--ssh-failure ssh status destination))))
+       (rexel--ssh-finish ssh (rexel--ssh-failure ssh status destination)))
+     t)
     (setq timer (run-at-time 0.05 0.05
                              (lambda ()
                                (cond ((not (rexel--ssh-current-p ssh))

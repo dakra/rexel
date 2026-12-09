@@ -203,6 +203,40 @@ It prints a greeting first, as a shell's startup files can.")
         (should (equal (list failure) told))
         (should-not rexel--ssh-forwards)))))
 
+(ert-deftest rexel-test-ssh-forward-merges-stderr ()
+  "A forwarding ssh shares one pipe for stdout and stderr.
+When `ssh -N' redirects stdout to /dev/null while staying alive, stderr keeps
+the pipe write end open so Emacs does not see a premature EOF on stdout."
+  (let (stderr-props)
+    (rexel-test--with-ssh
+        (lambda (args)
+          (if (member "-L" args)
+              "exec >/dev/null; sleep 30"
+            (concat "echo 'Warning: host key' >&2; " rexel-test--status-script)))
+      (let ((orig-make (symbol-function 'make-process)))
+        (cl-letf (((symbol-function 'make-process)
+                   (lambda (&rest props)
+                     (let ((cmd (plist-get props :command)))
+                       (when (equal (car cmd) "ssh")
+                         (push (cons (if (member "-L" cmd) 'forward 'find)
+                                     (plist-get props :stderr))
+                               stderr-props)))
+                     (apply orig-make props))))
+          (let ((endpoint "ssh://devbox")
+                told)
+            (rexel--ssh-open endpoint (lambda (failure) (setq told (list failure))))
+            (should (rexel-test--until (lambda () (= 2 (length rexel-test--ssh-runs)))))
+            (should (alist-get 'find stderr-props))
+            (should-not (alist-get 'forward stderr-props))
+            (should-not (seq-some (lambda (p)
+                                    (string-prefix-p "rexel ssh stderr" (process-name p)))
+                                  (process-list)))
+            (rexel-test--ssh-listen endpoint)
+            (should (rexel-test--until (lambda () told)))
+            (should (equal '(nil) told))
+            (should (process-live-p
+                     (rexel--ssh-process (cdr (assoc endpoint rexel--ssh-forwards)))))))))))
+
 (ert-deftest rexel-test-ssh-timeout ()
   "ssh that does not forward in time is stopped."
   (let ((rexel--ssh-timeout 0.2))
