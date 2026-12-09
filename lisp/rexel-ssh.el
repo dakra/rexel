@@ -34,7 +34,8 @@ server's.  PROCESS is the ssh process: first the one finding the server,
 if the endpoint names no socket, then the forward.  READY is non-nil once
 ssh has made SOCKET.  WAITERS are the functions to call then with nil,
 or with a message saying why it will not.  ERROR is the last line ssh wrote
-to its standard error.  TIMER is the timer of the process's deadline."
+to its standard error, or for the forward to its standard output or standard
+error.  TIMER is the timer of the process's deadline."
   endpoint socket process ready waiters error timer)
 
 (defvar rexel--ssh-forwards nil
@@ -168,9 +169,10 @@ with a message saying why ssh does not forward it."
 Call ON-EXIT with its exit status and output.  Each line ssh writes to its
 standard error becomes SSH's ERROR in turn.  When MERGE-STDERR is non-nil,
 standard output and standard error share one pipe so closing stdout alone
-does not leave an EOF pipe open while ssh keeps running.  The process has
-`rexel--ssh-timeout' seconds to reach DESTINATION and do its part, and a
-process that cannot start fails the forward."
+does not leave an EOF pipe open while ssh keeps running; the lines of both
+then become ERROR, and the output ON-EXIT gets is always empty.  The
+process has `rexel--ssh-timeout' seconds to reach DESTINATION and do its
+part, and a process that cannot start fails the forward."
   (setf (rexel--ssh-error ssh) nil
         (rexel--ssh-timer ssh)
         (run-at-time rexel--ssh-timeout nil
@@ -189,7 +191,9 @@ process that cannot start fails the forward."
              (let ((lines (split-string (concat partial text) "\r?\n")))
                (setq partial (car (last lines)))
                (dolist (line (butlast lines))
-                 (unless (string-empty-p (string-trim line))
+                 ;; The lines after the forward ended do not say why it did.
+                 (when (and (rexel--ssh-current-p ssh)
+                            (not (string-empty-p (string-trim line))))
                    (setf (rexel--ssh-error ssh) (string-trim line))
                    ;; ssh cannot make the socket.
                    (when (and (not (rexel--ssh-ready ssh))
@@ -197,16 +201,19 @@ process that cannot start fails the forward."
                      (rexel--ssh-finish ssh (string-trim line))))))))
           (finish
            (lambda (&rest _)
-             ;; ssh can exit before or after its standard error ends.
+             ;; ssh can exit before or after its standard error ends.  When
+             ;; that shares the process's own pipe, Emacs reads what is left
+             ;; in it before running this sentinel, but not what a proxy
+             ;; command that outlives ssh writes later.
              (when (and proc (not done)
                         (not (process-live-p proc))
                         (not (and err (process-live-p err))))
                (setq done t)
                (cancel-timer (rexel--ssh-timer ssh))
-               (unless (string-empty-p (string-trim partial))
-                 (setf (rexel--ssh-error ssh) (string-trim partial)))
                (when err (delete-process err))
                (when (rexel--ssh-current-p ssh)
+                 (unless (string-empty-p (string-trim partial))
+                   (setf (rexel--ssh-error ssh) (string-trim partial)))
                  (funcall on-exit (process-exit-status proc)
                           (apply #'concat (nreverse out))))))))
       (condition-case e
@@ -296,6 +303,8 @@ The forward SSH is ready once ssh has logged in and made the socket."
            "--" destination)
      (lambda (status _output)
        (rexel--ssh-finish ssh (rexel--ssh-failure ssh status destination)))
+     ;; ssh -N writes nothing of its own to standard output.  A line a
+     ;; LocalCommand prints there is taken for one of ssh's errors.
      t)
     (setq timer (run-at-time 0.05 0.05
                              (lambda ()
