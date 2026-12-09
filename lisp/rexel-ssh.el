@@ -24,6 +24,7 @@
 
 (declare-function rexel--parse-json "rexel" (string))
 (declare-function rexel--normalize-endpoint "rexel" (address))
+(declare-function rexel--unix-sockets-p "rexel" ())
 (declare-function rexel--prompt-later "rexel" (function))
 (declare-function rexel--write-earliest "rexel" (process))
 
@@ -91,9 +92,11 @@ DESTINATION is the URL without the socket path, SOCKET the path or nil."
 
 (defun rexel--ssh-tramp-endpoint (file)
   "Return the ssh:// endpoint of the machine the TRAMP FILE is on, or nil.
-It is nil unless FILE has a method of `rexel--ssh-tramp-methods' and no hops."
+It is nil unless FILE has a method of `rexel--ssh-tramp-methods' and no hops,
+and Emacs can use the socket ssh forwards, see `rexel--unix-sockets-p'."
   (let ((host (file-remote-p file 'host)))
-    (when (and (member (file-remote-p file 'method) rexel--ssh-tramp-methods)
+    (when (and (rexel--unix-sockets-p)
+               (member (file-remote-p file 'method) rexel--ssh-tramp-methods)
                ;; Emacs 29 leaves the hops out of the prefix.
                (not (string-search "|" (concat (file-remote-p file)
                                                (file-remote-p file 'hop))))

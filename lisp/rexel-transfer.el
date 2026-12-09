@@ -24,6 +24,7 @@
 (defvar rexel--block-id)
 (defvar rexel--writes)
 (defvar rexel--writes-overdue)
+(defvar rexel--shell-program)
 
 (declare-function rexel--conn-ws "rexel" (cl-x) t)
 (declare-function rexel--conn-host "rexel" (cl-x) t)
@@ -82,6 +83,46 @@ TEMP is non-nil when FILE is a copy to delete afterwards."
           (random (ash 1 32)) (random (ash 1 16)) (random (ash 1 12))
           (logior #x8000 (random (ash 1 14))) (random (ash 1 48))))
 
+(defun rexel--shell-kind ()
+  "Return how the shell of this buffer's block reads words.
+That is `powershell' for PowerShell, `cmd' for cmd.exe and `posix' for
+another shell, named by the program Rex reports.  Before Rex reported
+one, it is `cmd' on Windows, whose double quotes PowerShell reads too,
+and `posix' elsewhere."
+  (let* ((program (seq-find #'stringp rexel--shell-program))
+         (name (and program
+                    (downcase
+                     (replace-regexp-in-string
+                      "\\`-\\|\\.exe\\'" ""
+                      (car (last (split-string program "[/\\\\]"))))))))
+    (cond ((member name '("pwsh" "powershell")) 'powershell)
+          ((equal name "cmd") 'cmd)
+          (name 'posix)
+          ((eq system-type 'windows-nt) 'cmd)
+          (t 'posix))))
+
+(defun rexel--quote-path (file kind)
+  "Return the local FILE quoted for a shell of KIND, see `rexel--shell-kind'.
+`shell-quote-argument' quotes for the shell of Emacs, not for that of
+the block.  On Windows, PowerShell and cmd.exe get backslashes.  cmd.exe
+has no escape inside double quotes, so a %NAME% there can still expand."
+  (let ((file (if (and (memq kind '(powershell cmd))
+                       (eq system-type 'windows-nt))
+                  (subst-char-in-string ?/ ?\\ file)
+                file)))
+    (pcase kind
+      ;; PowerShell reads typographic single quotes as quotes too.
+      ('powershell (concat "'" (replace-regexp-in-string
+                                "['‘’‚‛]" "\\&\\&" file)
+                           "'"))
+      ('cmd (concat "\"" file "\""))
+      ;; As `shell-quote-argument' does for a POSIX shell.
+      (_ (if (string-empty-p file)
+             "''"
+           (replace-regexp-in-string
+            "\n" "'\n'"
+            (replace-regexp-in-string "[^-0-9a-zA-Z_./\n]" "\\\\\\&" file)))))))
+
 (defun rexel--send-files (files)
   "Hand FILES to the program in this block by typing their paths.
 When the server runs on this machine and all FILES are local, their own
@@ -93,8 +134,10 @@ under; calls made in one command share a batch."
     (user-error "Not connected; use M-x rexel-attach"))
    ((and (null (rexel--conn-host rexel--conn))
          (not (seq-some #'file-remote-p files)))
-    (ghostel-paste-string
-     (concat (mapconcat #'shell-quote-argument files " ") " ")))
+    (let ((kind (rexel--shell-kind)))
+      (ghostel-paste-string
+       (concat (mapconcat (lambda (file) (rexel--quote-path file kind)) files " ")
+               " "))))
    (t
     (dolist (file files)
       (unless (and (file-regular-p file) (file-readable-p file))

@@ -160,6 +160,36 @@ path, is tried on its scheme's port, then on Rex's port 7297.  An entry
 replaces a host of the same label known to Rex.  Buffers of a host are
 named =*rex:SESSION@HOST:TAB*=.
 
+** Windows
+
+Rex on Windows listens on a named pipe, which Emacs cannot open.  Have the
+server listen on a loopback address too, and name it in
+=rexel-local-endpoint=; it is then this machine's server, which =M-x rexel=
+and the project commands use for local directories:
+
+#+begin_src emacs-lisp
+(setq rexel-local-endpoint "http://127.0.0.1:7297"
+      rexel-server-arguments '("--extra-listen" "http://127.0.0.1:7297"
+                               "--allow-anonymous"))
+#+end_src
+
+=rexel-start-server= runs =rex server start= with the arguments, and
+reports a server that runs without listening there; Rex applies the
+arguments only to a server it starts, so =rex server stop= it first.  To
+have Rex start it at sign-in instead, run =rex server install --user --
+--extra-listen http://127.0.0.1:7297 --allow-anonymous=.
+
+=--allow-anonymous= lets every process on the machine use the server, with
+your rights.  Use it on a machine you alone use, or reach the server over
+Tailscale as in [[*Without =rex= on this machine][Without =rex= on this machine]] instead.  Unix sockets are not an
+option: Emacs on Windows cannot connect to them, so ssh addresses that
+forward a socket do not work either.  Rexel leaves both kinds of address
+out there, and a TRAMP directory needs a server in =rexel-tramp-hosts=.
+
+Files dropped or pasted on a terminal of this machine's server are typed
+as paths quoted for the block's shell: PowerShell, cmd.exe or a POSIX
+shell such as Git Bash.
+
 * Sessions
 
 =M-x rexel-attach= lists a server's sessions and opens one ghostel buffer
@@ -647,6 +677,8 @@ the blocks of a session that is detached or destroyed (=kill-buffer-hook=).
 | =rexel-prefix-key=                    | ="C-c C-r"=                | Prefix for =rexel-prefix-map= in block buffers               |
 | =rexel-autostart-server=              | =t=                        | Start a missing server here or over ssh: =t=, =ask= or =nil= |
 | =rexel-program=                       | ="rex"=                    | The Rex command-line program                                 |
+| =rexel-local-endpoint=                | =nil=                      | This machine's server where Emacs cannot dial Rex's, see [[*Windows][Windows]] |
+| =rexel-server-arguments=              | =nil=                      | Arguments for =rex server start=                             |
 
 Block buffers run =rexel-block-mode=, whose hook =rexel-block-mode-hook= runs
 in each new one.
