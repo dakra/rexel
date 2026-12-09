@@ -4,6 +4,14 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Added
+- `rexel-local-endpoint` names a network address of this machine's
+  server, for a server Emacs cannot dial, such as Rex on Windows, which
+  listens on a named pipe.  The server is then this machine's, so `rexel`
+  and the project commands find it for local directories.
+- `rexel-server-arguments` gives `rex server start` more arguments, such
+  as `--extra-listen`, for the server `rexel-start-server` starts.
+
 ## [0.7.0] — 2026-11-30
 
 ### Added

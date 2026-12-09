@@ -269,6 +269,78 @@
                          (rexel--hosts))))
       (delete-file local))))
 
+(defmacro rexel-test-with-listener (var &rest body)
+  "Run BODY with VAR the http URL of a loopback listener, closed afterwards."
+  (declare (indent 1))
+  `(let* ((server (make-network-process
+                   :name "rexel-test-listener" :server t :noquery t
+                   :host "127.0.0.1" :service t
+                   :filter #'ignore :sentinel #'ignore))
+          (,var (format "http://127.0.0.1:%d" (process-contact server :service))))
+     (unwind-protect (progn ,@body)
+       (delete-process server))))
+
+(ert-deftest rexel-test-local-endpoint ()
+  (rexel-test-with-listener url
+    (let ((rexel-local-endpoint url))
+      (should (equal url (rexel--local-endpoint))))
+    (let ((rexel-local-endpoint nil))
+      (should-not (rexel--local-endpoint)))
+    (let ((rexel-local-endpoint "http://127.0.0.1:1"))
+      (should-not (rexel--local-endpoint)))
+    (let ((rexel-local-endpoint "/tmp/rex.sock"))
+      (should-not (rexel--local-endpoint)))))
+
+(ert-deftest rexel-test-hosts-local-endpoint ()
+  "A server on a named pipe is this machine's through `rexel-local-endpoint'."
+  (rexel-test-with-listener url
+    (let ((rexel-hosts '(("studio" . "studio.ts.net")))
+          (rexel-local-endpoint url))
+      (cl-letf (((symbol-function 'rexel--rex-json)
+                 (lambda (&rest args)
+                   (if (equal (car args) "server")
+                       '((endpoint . "npipe:////./pipe/rex-S-1"))
+                     '((hosts . []))))))
+        (should (equal `((nil ,url) ("studio" "https://studio.ts.net"
+                                     "https://studio.ts.net:7297"))
+                       (rexel--hosts)))
+        ;; Nothing listens: this machine has no server.
+        (let ((rexel-local-endpoint "http://127.0.0.1:1"))
+          (should (equal '(("studio" "https://studio.ts.net"
+                            "https://studio.ts.net:7297"))
+                         (rexel--hosts))))
+        ;; A Unix socket server is used as before.
+        (let ((local (make-temp-file "rexel")))
+          (unwind-protect
+              (cl-letf (((symbol-function 'rexel--socket-live-p) #'file-exists-p)
+                        ((symbol-function 'rexel--rex-json)
+                         (lambda (&rest args)
+                           (if (equal (car args) "server")
+                               `((endpoint . ,(concat "unix://" (url-hexify-string local))))
+                             '((hosts . []))))))
+                (should (equal local (car (cdar (rexel--hosts))))))
+            (delete-file local)))))))
+
+(ert-deftest rexel-test-start-server-arguments ()
+  (let (args)
+    (cl-letf (((symbol-function 'rexel--program) (lambda () "rex"))
+              ((symbol-function 'call-process)
+               (lambda (_program _in _out _display &rest rest)
+                 (setq args rest) 0)))
+      (let ((rexel-server-arguments nil)
+            (rexel-local-endpoint nil))
+        (rexel-start-server)
+        (should (equal '("server" "start") args)))
+      (let ((rexel-server-arguments '("--extra-listen" "http://127.0.0.1:7297"))
+            (rexel-local-endpoint nil))
+        (rexel-start-server)
+        (should (equal '("server" "start" "--extra-listen" "http://127.0.0.1:7297")
+                       args)))
+      ;; A server that runs without listening on the endpoint is reported.
+      (let ((rexel-local-endpoint "http://127.0.0.1:1")
+            (rexel--start-wait-tries 0))
+        (should-error (rexel-start-server) :type 'user-error)))))
+
 (ert-deftest rexel-test-normalize-endpoint ()
   (pcase-dolist (`(,address ,endpoint)
                  '(("unix:///tmp/a%20b.sock" "/tmp/a b.sock")
