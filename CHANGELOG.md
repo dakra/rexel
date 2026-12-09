@@ -19,6 +19,13 @@ All notable changes to this project will be documented in this file.
   a Unix socket for either end, and `LISTEN:TARGET`, as `ssh -L` spells
   it, names the port or socket to listen on: `8080:/run/app.sock`,
   `/tmp/docker.sock:/var/run/docker.sock`.
+- This machine's server on Windows, where Rex listens on a named pipe,
+  which Emacs cannot open: rexel connects to a TCP address the server
+  listens on too.  `rexel-server-arguments` adds arguments to the
+  `rex server start` that `rexel-start-server` runs, such as the
+  `--extra-listen` for that address; see Windows in the README.  There
+  `rexel-start-server` reports a server Emacs cannot connect to, and
+  socket paths and `ssh://` addresses are left out.
 
 ### Changed
 - Requires Rex 1.0.0 or later, for its API revision 31.

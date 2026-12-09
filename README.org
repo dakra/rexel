@@ -82,8 +82,8 @@ The rest of this document covers each part in detail.
 
 * Requirements
 
-- Rex 1.0.0 or later, for macOS, Linux or FreeBSD.  On macOS it
-  comes with the Rex app, which need not run; rexel looks for
+- Rex 1.0.0 or later, for macOS, Linux, FreeBSD or [[*Windows][Windows]].  On
+  macOS it comes with the Rex app, which need not run; rexel looks for
   =rexel-program= on =exec-path=, then for the copy inside the app.  The app
   does not put =rex= on =PATH=; for use in a shell, symlink it:
   #+begin_src sh
@@ -162,6 +162,33 @@ An absolute file name is a Unix socket.  A host alone, without port or
 path, is tried on its scheme's port, then on Rex's port 7297.  An entry
 replaces a host of the same label known to Rex.  Buffers of a host are
 named =*rex:SESSION@HOST:TAB*=.
+
+** Windows
+
+Rex on Windows listens on a named pipe, which Emacs cannot open, so rexel
+connects to a TCP address of this machine's server.  Have the server
+listen on one:
+
+#+begin_src emacs-lisp
+(setq rexel-server-arguments
+      '("--extra-listen" "http://127.0.0.1:7297" "--allow-anonymous"))
+#+end_src
+
+=rexel-start-server= gives =rex server start= these arguments.  Rex applies
+them only to a server it starts, so stop one that runs with =rex server
+stop= first.  To have Rex start the server at sign-in instead:
+
+#+begin_src sh
+rex server install --user -- --extra-listen http://127.0.0.1:7297 --allow-anonymous
+#+end_src
+
+=--allow-anonymous= lets every program on the machine use the server, with
+your rights.  Use it on a machine you alone use, or reach the server over
+Tailscale as in [[*Without =rex= on this machine][Without =rex= on this machine]] instead.
+
+Emacs on Windows cannot connect to Unix sockets.  Rexel leaves out socket
+paths and =ssh://= addresses there, whose forward is a socket, so a TRAMP
+directory needs a known server, see [[*Other machines][Other machines]].
 
 * Sessions
 
@@ -724,6 +751,7 @@ the blocks of a session that is detached or destroyed (=kill-buffer-hook=).
 | =rexel-prefix-key=                    | ="C-c C-r"=                | Prefix for =rexel-prefix-map= in block buffers               |
 | =rexel-autostart-server=              | =t=                        | Start a missing server here or over ssh: =t=, =ask= or =nil= |
 | =rexel-program=                       | ="rex"=                    | The Rex command-line program                                 |
+| =rexel-server-arguments=              | =nil=                      | More arguments for =rex server start=                        |
 
 Block buffers run =rexel-block-mode=, whose hook =rexel-block-mode-hook= runs
 in each new one.

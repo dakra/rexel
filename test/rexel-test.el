@@ -269,6 +269,28 @@
                          (rexel--hosts))))
       (delete-file local))))
 
+(ert-deftest rexel-test-hosts-tcp-listener ()
+  "Without Unix sockets, this machine's server is at its TCP listener."
+  (let ((rexel-hosts nil)
+        (listeners [((endpoint . "npipe:////./pipe/rex-S-1")
+                     (transport . "named_pipe") (primary . t))
+                    ((endpoint . "http://127.0.0.1:0")
+                     (addresses . ["127.0.0.1:7297"]) (transport . "tcp"))]))
+    (cl-letf (((symbol-function 'rexel--unix-sockets-p) #'ignore)
+              ((symbol-function 'rexel--rex-json)
+               (lambda (&rest args)
+                 (if (equal (car args) "server")
+                     `((endpoint . "npipe:////./pipe/rex-S-1")
+                       (listeners . ,listeners))
+                   '((hosts . []))))))
+      (should (equal '((nil "http://127.0.0.1:7297")) (rexel--hosts)))
+      ;; With Unix sockets only the socket counts.
+      (cl-letf (((symbol-function 'rexel--unix-sockets-p) (lambda () t))
+                ((symbol-function 'rexel--socket-live-p) #'ignore))
+        (should-not (rexel--hosts)))
+      (setq listeners (seq-take listeners 1))
+      (should-not (rexel--hosts)))))
+
 (ert-deftest rexel-test-normalize-endpoint ()
   (pcase-dolist (`(,address ,endpoint)
                  '(("unix:///tmp/a%20b.sock" "/tmp/a b.sock")
@@ -300,6 +322,14 @@
     (should (rexel--network-endpoint-p "https://h")))
   (let ((case-fold-search t))
     (should-not (rexel--network-endpoint-p "HTTPS://h"))))
+
+(ert-deftest rexel-test-endpoints-without-unix-sockets ()
+  "Without Unix sockets, as on Windows, socket and ssh addresses are left out."
+  (cl-letf (((symbol-function 'rexel--unix-sockets-p) #'ignore))
+    (should (equal '("https://studio.ts.net" "https://studio.ts.net:7297")
+                   (rexel--endpoints '("unix:///tmp/rex.sock" "/tmp/rex.sock"
+                                       "ssh://studio" "studio.ts.net"))))
+    (should-not (rexel--ssh-tramp-endpoint "/ssh:devbox:/srv/"))))
 
 (ert-deftest rexel-test-endpoints-add-default-port ()
   (pcase-dolist (`(,addresses . ,endpoints)
@@ -2696,6 +2726,7 @@ is waiting to be read."
   "The server starts only with no host known and as the option allows."
   (let* ((local '(nil "/tmp/rex.sock"))
          (rexel-program "rex")
+         (rexel-server-arguments nil)
          hosts started asked answer
          (read-host
           (lambda (option known)
@@ -2703,6 +2734,7 @@ is waiting to be read."
             (let ((rexel-autostart-server option))
               (ignore-errors (rexel--read-host))))))
     (cl-letf (((symbol-function 'rexel--hosts) (lambda () hosts))
+              ((symbol-function 'rexel--local-endpoint) (lambda () (cadr local)))
               ((symbol-function 'executable-find) (lambda (_) "/bin/rex"))
               ((symbol-function 'y-or-n-p) (lambda (_) (setq asked t) answer))
               ((symbol-function 'call-process)
@@ -2745,6 +2777,25 @@ is waiting to be read."
   (cl-letf (((symbol-function 'executable-find) (lambda (_) "/bin/rex"))
             ((symbol-function 'call-process) (lambda (&rest _) 1)))
     (should-error (rexel-start-server) :type 'user-error)))
+
+(ert-deftest rexel-test-start-server-arguments ()
+  "The server gets `rexel-server-arguments'; without Unix sockets Emacs has
+to reach it."
+  (let ((rexel-server-arguments '("--extra-listen" "http://127.0.0.1:7297"))
+        (endpoint "http://127.0.0.1:7297")
+        args)
+    (cl-letf (((symbol-function 'rexel--program) (lambda () "rex"))
+              ((symbol-function 'call-process)
+               (lambda (_program _in _out _display &rest rest)
+                 (setq args rest)
+                 0))
+              ((symbol-function 'rexel--unix-sockets-p) #'ignore)
+              ((symbol-function 'rexel--local-endpoint) (lambda () endpoint)))
+      (rexel-start-server)
+      (should (equal '("server" "start" "--extra-listen" "http://127.0.0.1:7297")
+                     args))
+      (setq endpoint nil)
+      (should-error (rexel-start-server) :type 'user-error))))
 
 (ert-deftest rexel-test-annotation ()
   "A block is annotated with the state of a stream that is not live."

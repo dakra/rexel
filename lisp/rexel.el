@@ -99,6 +99,15 @@ unless REX_AUTOSTART is off there.  `ask' asks first."
                  (const :tag "Always" t)
                  (const :tag "Never" nil)))
 
+(defcustom rexel-server-arguments nil
+  "Arguments for the `rex server start' of `rexel-start-server'.
+Rex applies them only to a server it starts: one that runs keeps its
+settings until `rex server stop'.  On Windows rexel needs a TCP address
+of the server, as (\"--extra-listen\" \"http://127.0.0.1:7297\"
+\"--allow-anonymous\") gives it, and every program on this machine can
+then use the server."
+  :type '(repeat string))
+
 (defcustom rexel-session-label-function nil
   "Function turning a label given to `rexel-new-session' into the one used.
 It receives the label, \"\" when none was given, in the buffer the
@@ -355,12 +364,21 @@ A URL without port and path is tried on `rexel--default-port' too."
         (list endpoint (format "%s:%d" endpoint rexel--default-port))
       (list endpoint))))
 
+(defun rexel--unix-sockets-p ()
+  "Return non-nil if this Emacs can connect to a Unix socket.
+Emacs on Windows cannot."
+  (featurep 'make-network-process '(:family local)))
+
 (defun rexel--endpoints (addresses)
   "Return the endpoints to try for the server ADDRESSES, in order.
-Unusable addresses and repeated endpoints are left out."
+Unusable addresses and repeated endpoints are left out, and without
+`rexel--unix-sockets-p' socket paths and ssh:// URLs too."
   (delete-dups
    (mapcan #'rexel--with-default-port
-           (delq nil (mapcar #'rexel--normalize-endpoint addresses)))))
+           (seq-filter (lambda (endpoint)
+                         (and endpoint (or (rexel--network-endpoint-p endpoint)
+                                           (rexel--unix-sockets-p))))
+                       (mapcar #'rexel--normalize-endpoint addresses)))))
 
 (defun rexel--socket-live-p (path)
   "Return non-nil if something accepts connections on the Unix socket PATH."
@@ -369,17 +387,32 @@ Unusable addresses and repeated endpoints are left out."
                                           :service path :noquery t))
     t))
 
+(defun rexel--local-endpoint ()
+  "Return the endpoint of this machine's server, or nil when it has none.
+It is the server's Unix socket when that accepts connections, and
+without `rexel--unix-sockets-p' the address of a TCP listener of the
+server, which on Windows listens on a named pipe."
+  (let* ((status (rexel--rex-json "server" "status" "--json"))
+         (endpoint (alist-get 'endpoint status))
+         (socket (cond ((and endpoint (string-prefix-p "unix://" endpoint))
+                        (rexel--normalize-endpoint endpoint))
+                       ((eq system-type 'darwin)
+                        (expand-file-name "~/Library/Application Support/rex/server.sock"))
+                       (t "/run/rex/server.sock"))))
+    (if (rexel--unix-sockets-p)
+        (and (rexel--socket-live-p socket) socket)
+      (when-let* ((tcp (seq-find (lambda (listener)
+                                   (equal (alist-get 'transport listener) "tcp"))
+                                 (alist-get 'listeners status)))
+                  (address (car (append (alist-get 'addresses tcp) nil))))
+        (concat "http://" address)))))
+
 (defun rexel--hosts ()
   "Return the servers to attach to as (LABEL . ENDPOINTS) pairs.
 ENDPOINTS are Unix socket paths and http, https or ssh URLs, in the
-order to try them.  This machine's server has label nil and is listed when its
-socket accepts connections.  Hosts without a usable address are left out."
-  (let* ((status (alist-get 'endpoint (rexel--rex-json "server" "status" "--json")))
-         (local (cond ((and status (string-prefix-p "unix://" status))
-                       (rexel--normalize-endpoint status))
-                      ((eq system-type 'darwin)
-                       (expand-file-name "~/Library/Application Support/rex/server.sock"))
-                      (t "/run/rex/server.sock")))
+order to try them.  This machine's server has label nil and is listed when
+`rexel--local-endpoint' finds it.  Hosts without a usable address are left out."
+  (let* ((local (rexel--local-endpoint))
          (mine (mapcar (lambda (h)
                          (cons (car h) (rexel--endpoints (ensure-list (cdr h)))))
                        rexel-hosts))
@@ -388,7 +421,7 @@ socket accepts connections.  Hosts without a usable address are left out."
                             (cons (alist-get 'label h)
                                   (rexel--endpoints (alist-get 'endpoints h)))))
                         (alist-get 'hosts (rexel--rex-json "hosts" "list" "--json")))))
-    (append (and (rexel--socket-live-p local) (list (list nil local)))
+    (append (and local (list (list nil local)))
             (seq-filter (lambda (h) (and (stringp (car h)) (cdr h)))
                         (append mine
                                 (seq-remove (lambda (h) (assoc-string (car h) mine t))
@@ -2891,12 +2924,18 @@ most recently selected."
 
 ;;;###autoload
 (defun rexel-start-server ()
-  "Start this machine's Rex server, which keeps running after Emacs exits."
+  "Start this machine's Rex server, which keeps running after Emacs exits.
+It gets `rexel-server-arguments'.  Without `rexel--unix-sockets-p', signal
+an error when the server has no address Emacs can connect to."
   (interactive)
   (let ((rex (or (rexel--program)
                  (user-error "Cannot find %s; see `rexel-program'" rexel-program))))
-    (unless (zerop (call-process rex nil nil nil "server" "start"))
+    (unless (zerop (apply #'call-process rex nil nil nil
+                          "server" "start" rexel-server-arguments))
       (user-error "Could not start the Rex server"))
+    (unless (or (rexel--unix-sockets-p) (rexel--local-endpoint))
+      (user-error
+       "Emacs cannot connect to the Rex server; see `rexel-server-arguments'"))
     (message "Rex server running")))
 
 (defun rexel--autostart-server ()
