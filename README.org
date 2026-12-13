@@ -22,6 +22,8 @@ session at the same time.
 - Forward a port of the server's machine, such as a development server's,
   and open links to localhost through the forward; or forward a port of
   this machine to the server's.
+- =rex open= in a block opens a link in this machine's browser and a
+  file in Emacs.
 - Directory tracking and command state from the processes Rex reports.
 - Your ghostel key bindings and settings apply in every block buffer.
 - Optional pickers with previews and Embark actions, see [[*Consult and Embark][Consult and Embark]].
@@ -539,6 +541,34 @@ seconds without progress.
 On this machine's server a block's ports are local already and nothing is
 forwarded.
 
+* Opening links and files from a block
+
+=rex open URL= in a block asks the Rex client that owns the block to
+open the link, and =rex open FILE= to open the file.  On a Linux server
+a Rex terminal also sets =BROWSER= to =rex-open=, so a program that
+signs in through a browser asks the same way.
+
+For a block Emacs owns, Rexel asks before it opens anything, and takes
+=yes= for an answer, not a single key.  With =rexel-open-urls= set to
+=t= it opens what a program on the server's machine asks for unasked,
+and still asks about the request of another Rex client; with =nil= it
+refuses.  =rex open= waits ten seconds for the answer and then fails; a
+request confirmed after that is opened all the same.
+
+An http or https link opens with =browse-url=, and a link to localhost
+on another machine's server through a forward of its port, as a link in
+the block's buffer does.  A file is visited in Emacs: the file itself on
+this machine's server and on a server with a TRAMP prefix, see
+[[*Other machines][Other machines]], otherwise a copy downloaded to the temporary directory,
+which Emacs does not send back.  The copy is fetched after =rex open=
+has returned, so a failure shows in Emacs only.  Other URLs, such as
+=mailto:=, are refused, and so is anything but a regular file.
+
+Emacs visits such a file as any other: its name and contents choose the
+major mode and the file-local variables, and a mode may run programs on
+it.  Leave =rexel-open-urls= at =ask= for a server whose programs you
+would not let do that.
+
 * Shell integration
 
 The Rex server starts the shell of a block, so ghostel cannot inject its
@@ -644,6 +674,7 @@ the blocks of a session that is detached or destroyed (=kill-buffer-hook=).
 | =rexel-port-forward-new-ports=        | =message=                  | A block's new port: =message=, =t= to forward it or =nil=    |
 | =rexel-port-forward-when-port-closes= | =remember=                 | A forward whose port closed: =remember=, =close= or =keep=   |
 | =rexel-port-forward-links=            | =t=                        | Open links to localhost through a forward                    |
+| =rexel-open-urls=                     | =ask=                      | What =rex open= in a block gets: =ask=, =t= or =nil=         |
 | =rexel-prefix-key=                    | ="C-c C-r"=                | Prefix for =rexel-prefix-map= in block buffers               |
 | =rexel-autostart-server=              | =t=                        | Start a missing server here or over ssh: =t=, =ask= or =nil= |
 | =rexel-program=                       | ="rex"=                    | The Rex command-line program                                 |
@@ -653,8 +684,8 @@ in each new one.
 
 * Status
 
-Attaching, typing, resizing, uploads, downloads, port forwards and the
-basic layout commands work.
+Attaching, typing, resizing, uploads, downloads, port forwards,
+=rex open= and the basic layout commands work.
 
 A dropped data connection resumes its stream, and a lost control
 connection is redialled with backoff while sessions are attached; typing

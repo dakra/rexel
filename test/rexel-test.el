@@ -4219,5 +4219,345 @@ passed on.  Return (PROMPTS . METHODS), the methods oldest first."
           (should-not (rexel-block-buffer "lookup:none"))
           (should-not (rexel-block-buffer nil)))))))
 
+;;; Opening URLs and files
+
+(defun rexel-test--perform (url &optional kind action block)
+  "Return the event of a request to open URL from a principal of KIND.
+KIND is \"peer\" unless given, ACTION `client.url.open' and BLOCK the
+block of `rexel-test--with-block-buffer'."
+  `((type . "client_perform_requested")
+    (payload . ((call_id . "7")
+                (action . ,(or action "client.url.open"))
+                (args . ((url . ,url)))
+                (origin . "cli")
+                (session_id . "k")
+                (block_id . ,(or block "block:00000k"))
+                (requester . ((principal . ((kind . ,(or kind "peer"))
+                                            (display . "uid 501")))))))))
+
+(defun rexel-test--reply (sent)
+  "Return what the `client.reply' in SENT says after its call ID.
+That is (result . :null), or (error . ERROR)."
+  (let ((payload (alist-get 'payload (rexel-test--find "client.reply" sent))))
+    (should (equal "7" (alist-get 'call_id payload)))
+    (cadr payload)))
+
+(defun rexel-test--refused-p (sent)
+  "Return non-nil when the `client.reply' in SENT refuses."
+  (equal "refused" (alist-get 'code (cdr (rexel-test--reply sent)))))
+
+(defmacro rexel-test--opening (sent buf browsed answer &rest body)
+  "Run BODY as `rexel-test--with-block-buffer' with SENT and BUF.
+The (URL . BUFFER) of each `browse-url' collect in BROWSED, and a prompt
+calls ANSWER, a function."
+  (declare (indent 4))
+  `(rexel-test--with-block-buffer ,sent ,buf
+     (let ((,browsed nil)
+           (rexel--open-asking nil))
+       (cl-letf (((symbol-function 'rexel--prompt-later) #'funcall)
+                 ((symbol-function 'browse-url)
+                  (lambda (url &rest _)
+                    (push (cons url (current-buffer)) ,browsed)))
+                 ((symbol-function 'yes-or-no-p) ,answer))
+         ,@body))))
+
+(ert-deftest rexel-test-open-url ()
+  "A link a program asks for opens in its block's buffer, and is answered."
+  (rexel-test--opening sent buf browsed (lambda (_) (error "Asked"))
+    (let ((rexel-open-urls t)
+          (conn rexel--conn))
+      (rexel--on-event conn (rexel-test--perform "https://example.com/a?b=1"))
+      (should (equal `(("https://example.com/a?b=1" . ,buf)) browsed))
+      (should (equal '(result . :null) (rexel-test--reply sent)))
+      ;; The caller gave up meanwhile.
+      (cl-letf (((symbol-function 'message)
+                 (lambda (&rest _) (error "Reported"))))
+        (rexel-test--respond conn (car sent) nil '((code . "not_found"))))
+      ;; From a block rexel does not show, in no block's buffer.
+      (setq browsed nil)
+      (rexel--on-event conn (rexel-test--perform "http://localhost:8123/" nil nil
+                                                 "block:other"))
+      (should (equal "http://localhost:8123/" (caar browsed)))
+      (should-not (buffer-live-p (cdar browsed)))
+      ;; There a link to localhost of another machine has no forward.
+      (setf (rexel--conn-host conn) "far")
+      (setq browsed nil sent nil)
+      (rexel--on-event conn (rexel-test--perform "http://localhost:8123/" nil nil
+                                                 "block:other"))
+      (should-not browsed)
+      (should (rexel-test--refused-p sent))
+      (rexel--on-event conn (rexel-test--perform "https://example.com/" nil nil
+                                                 "block:other"))
+      (should (equal "https://example.com/" (caar browsed)))
+      (let ((rexel-port-forward-links nil))
+        (rexel--on-event conn (rexel-test--perform "http://localhost:8123/" nil nil
+                                                   "block:other")))
+      (should (equal "http://localhost:8123/" (caar browsed))))))
+
+(ert-deftest rexel-test-open-refuses ()
+  "Another action, another kind of URL and a nil option are refused unasked."
+  (dolist (case '(("client.window.new" "https://example.com/" t "not_supported")
+                  (nil "mailto:someone@example.com" t "refused")
+                  (nil "javascript:alert(1)" t "refused")
+                  (nil "file:relative" t "refused")
+                  (nil "file:" t "refused")
+                  (nil "file://host/share" t "refused")
+                  (nil "https://exa mple.com/" t "refused")
+                  (nil "https://bücher.example/" t "refused")
+                  (nil nil t "refused")
+                  (nil [1 2] t "refused")
+                  (nil "https://example.com/" nil "refused")))
+    (rexel-test--opening sent _buf browsed (lambda (_) (error "Asked"))
+      (let ((rexel-open-urls (nth 2 case)))
+        (rexel--on-event rexel--conn
+                         (rexel-test--perform (nth 1 case) nil (nth 0 case)))
+        (should-not browsed)
+        (let ((reply (rexel-test--reply sent)))
+          (should (eq 'error (car reply)))
+          (should (equal (nth 3 case) (alist-get 'code (cdr reply))))))))
+  ;; Arguments that are no object.
+  (dolist (args '([1 2] "https://example.com/" nil))
+    (rexel-test--opening sent _buf browsed (lambda (_) (error "Asked"))
+      (let ((rexel-open-urls t)
+            (event (rexel-test--perform "https://example.com/")))
+        (setf (alist-get 'args (alist-get 'payload event)) args)
+        (rexel--on-event rexel--conn event)
+        (should-not browsed)
+        (should (rexel-test--refused-p sent))))))
+
+(ert-deftest rexel-test-open-encodes ()
+  "A URL is asked about and opened encoded, a scheme in capitals too."
+  (let ((asked nil))
+    (rexel-test--opening sent _buf browsed
+        (lambda (prompt) (setq asked prompt) t)
+      (let ((rexel-open-urls 'ask))
+        (rexel--on-event
+         rexel--conn
+         (rexel-test--perform "HTTPS://Example.com/ä b‮gpj.exe\nopen it? "))
+        (let ((url "https://example.com/%C3%A4%20b%E2%80%AEgpj.exe%0Aopen%20it?%20"))
+          (should (string-search (concat " asks to open " url "; open it? ") asked))
+          (should (equal (list url) (mapcar #'car browsed))))))))
+
+(ert-deftest rexel-test-open-asks ()
+  "A request is opened once confirmed, and refused when declined."
+  (let ((asked nil)
+        (short 'unset))
+    ;; Confirmed, with a whole word.
+    (rexel-test--opening sent _buf browsed
+        (lambda (prompt) (setq asked prompt short use-short-answers) t)
+      (let ((rexel-open-urls 'ask)
+            (use-short-answers t))
+        (rexel--on-event rexel--conn (rexel-test--perform "https://example.com/"))
+        (should (equal (concat "A program on this machine asks to open "
+                               "https://example.com/; open it? ")
+                       asked))
+        (should-not short)
+        (should browsed)
+        (should (equal '(result . :null) (rexel-test--reply sent)))
+        (should-not rexel--open-asking)))
+    ;; Confirmed after the connection closed: opened, and not answered.
+    (rexel-test--opening sent _buf browsed
+        (lambda (_) (setf (rexel--conn-client-id rexel--conn) nil) t)
+      (let ((rexel-open-urls 'ask))
+        (rexel--on-event rexel--conn (rexel-test--perform "https://example.com/"))
+        (should browsed)
+        (should-not sent)))
+    ;; Declined, and quit.
+    (dolist (answer (list #'ignore (lambda (_) (signal 'quit nil))))
+      (rexel-test--opening sent _buf browsed answer
+        (let ((rexel-open-urls 'ask))
+          (rexel--on-event rexel--conn (rexel-test--perform "https://example.com/"))
+          (should-not browsed)
+          (should (rexel-test--refused-p sent))
+          (should-not rexel--open-asking))))
+    ;; A prompt that cannot open.
+    (rexel-test--opening sent _buf browsed (lambda (_) (error "Minibuffer in use"))
+      (let ((rexel-open-urls 'ask))
+        (rexel--on-event rexel--conn (rexel-test--perform "https://example.com/"))
+        (should-not browsed)
+        (should (equal '((code . "refused") (message . "Minibuffer in use"))
+                       (cdr (rexel-test--reply sent))))
+        (should-not rexel--open-asking)))
+    ;; Another Rex client is asked about even where programs are not.
+    (dolist (host '(nil "far"))
+      (setq asked nil)
+      (rexel-test--opening sent _buf browsed
+          (lambda (prompt) (setq asked prompt) nil)
+        (let ((rexel-open-urls t))
+          (setf (rexel--conn-host rexel--conn) host)
+          (rexel--on-event rexel--conn
+                           (rexel-test--perform "https://example.com/" "tailscale"))
+          (should (string-prefix-p
+                   (if host
+                       "uid 501, a Rex client of the server far, asks to open "
+                     "uid 501, a Rex client of this machine's server, asks to open ")
+                   asked))
+          (should-not browsed))))))
+
+(ert-deftest rexel-test-open-prompt-keeps-its-start ()
+  "A long URL shows without its middle, and a client's name as plain text."
+  (let ((asked nil))
+    (rexel-test--opening sent _buf browsed
+        (lambda (prompt) (setq asked prompt) t)
+      (let* ((rexel-open-urls 'ask)
+             (url (concat "https://example.com/" (make-string 5000 ?a) "/end"))
+             (event (rexel-test--perform url "tailscale")))
+        (setf (alist-get 'display
+                         (alist-get 'principal
+                                    (alist-get 'requester
+                                               (alist-get 'payload event))))
+              (concat "Eve\n" (make-string 200 ?x)))
+        (rexel--on-event rexel--conn event)
+        (should (< (length asked) 600))
+        (should (string-prefix-p (concat "Eve?" (make-string 56 ?x)
+                                         ", a Rex client of this machine's server,"
+                                         " asks to open https://example.com/aaa")
+                                 asked))
+        (should (string-search "aaa...(4624 more characters)...aaa" asked))
+        (should (string-suffix-p "a/end; open it? " asked))
+        (should (equal (list url) (mapcar #'car browsed)))))))
+
+(ert-deftest rexel-test-open-one-prompt ()
+  "A request that arrives while one is asked about is refused."
+  (rexel-test--opening sent _buf browsed (lambda (_) t)
+    (let ((rexel-open-urls 'ask)
+          (prompts nil))
+      (cl-letf (((symbol-function 'rexel--prompt-later)
+                 (lambda (function) (push function prompts))))
+        (rexel--on-event rexel--conn (rexel-test--perform "https://example.com/1"))
+        (should-not sent)
+        (rexel--on-event rexel--conn (rexel-test--perform "https://example.com/2"))
+        (should (= 1 (length prompts)))
+        (should (rexel-test--refused-p sent))
+        (setq sent nil)
+        (funcall (car prompts))
+        (should (equal '("https://example.com/1") (mapcar #'car browsed)))
+        (should (equal '(result . :null) (rexel-test--reply sent)))
+        (should-not rexel--open-asking)))))
+
+(ert-deftest rexel-test-open-failure ()
+  "An error and a quit while opening reach the caller, the error's text not."
+  (rexel-test--opening sent _buf _browsed (lambda (_) (error "Asked"))
+    (let ((rexel-open-urls t)
+          (messages nil))
+      (cl-letf (((symbol-function 'browse-url)
+                 (lambda (&rest _) (error "No browser")))
+                ((symbol-function 'message)
+                 (lambda (format &rest args)
+                   (push (apply #'format format args) messages))))
+        (rexel--on-event rexel--conn (rexel-test--perform "https://example.com/")))
+      (should (equal '((code . "internal") (message . "Emacs could not open it"))
+                     (cdr (rexel-test--reply sent))))
+      (should (equal '("rexel: cannot open https://example.com/: No browser")
+                     messages))
+      (setq sent nil)
+      (cl-letf (((symbol-function 'browse-url)
+                 (lambda (&rest _) (signal 'quit nil))))
+        (rexel--on-event rexel--conn (rexel-test--perform "https://example.com/")))
+      (should (rexel-test--refused-p sent)))))
+
+(ert-deftest rexel-test-open-file ()
+  "A file is visited by its path, under a TRAMP prefix, or as a downloaded copy."
+  (let ((url "file:///tmp/a%20b/%C3%A4%23%3F.txt")
+        (path "/tmp/a b/ä#?.txt"))
+    (rexel-test--opening sent buf _browsed (lambda (_) (error "Asked"))
+      (let ((rexel-open-urls t)
+            (rexel-tramp-hosts '(("box" . "/ssh:box:")))
+            (conn rexel--conn)
+            (visited nil)
+            (downloads nil))
+        (cl-letf (((symbol-function 'find-file-noselect)
+                   (lambda (file &rest _) (push file visited) (current-buffer)))
+                  ((symbol-function 'file-regular-p)
+                   (lambda (file) (not (string-suffix-p "/fifo" file))))
+                  ((symbol-function 'pop-to-buffer) #'ignore)
+                  ((symbol-function 'rexel--download)
+                   (lambda (path file callback)
+                     (push (list path file (current-buffer) callback) downloads))))
+          ;; This machine's server.
+          (rexel--on-event conn (rexel-test--perform url))
+          (should (equal (list path) visited))
+          (should (equal '(result . :null) (rexel-test--reply sent)))
+          ;; There a path of another machine is no file, however it is
+          ;; spelled, nor is a pipe, nor a name that does not show as it is.
+          (dolist (other '("file:///ssh:elsewhere:/etc/hosts"
+                           "file:///tmp/%2e%2e/ssh:elsewhere:/etc/hosts"
+                           "file:///tmp/../ssh:elsewhere:/etc/hosts"
+                           "file:///tmp/fifo"
+                           "file:///tmp/a%0Ab"
+                           "file:///tmp/a%00"
+                           "file:///tmp/%E2%80%AEgpj.exe"))
+            (setq visited nil sent nil)
+            (rexel--on-event conn (rexel-test--perform other))
+            (should-not visited)
+            (should (rexel-test--refused-p sent)))
+          ;; A server with a TRAMP prefix, also from a block rexel does not show.
+          (setf (rexel--conn-host conn) "box")
+          (rexel--on-event conn (rexel-test--perform url nil nil "block:other"))
+          (should (equal (list (concat "/ssh:box:" path)) visited))
+          (should-not downloads)
+          ;; There every path is one of the server's machine.
+          (setq visited nil)
+          (rexel--on-event conn (rexel-test--perform
+                                 "file:///tmp/%2e%2e/ssh:elsewhere:/etc/hosts"))
+          (should (equal '("/ssh:box:/ssh:elsewhere:/etc/hosts") visited))
+          (setq sent nil visited nil)
+          (rexel--on-event conn (rexel-test--perform "file:///tmp/fifo"))
+          (should-not visited)
+          (should (rexel-test--refused-p sent))
+          ;; Another server: a copy through the block.
+          (setf (rexel--conn-host conn) "far")
+          (setq visited nil)
+          (rexel--on-event conn (rexel-test--perform url))
+          (pcase-let ((`(,from ,to ,buffer ,callback) (car downloads)))
+            (unwind-protect
+                (progn
+                  (should (equal path from))
+                  (should (equal "ä#?.txt" (file-name-nondirectory to)))
+                  (should (file-in-directory-p to temporary-file-directory))
+                  (should (eq buf buffer))
+                  (should-not visited)
+                  (funcall callback to)
+                  (should (equal (list to) visited)))
+              (delete-directory (file-name-directory to))))
+          ;; A copy stays in its directory whatever the file is called.
+          (dolist (name '("~" "~root"))
+            (setq downloads nil)
+            (rexel--on-event conn (rexel-test--perform (concat "file:///srv/" name)))
+            (let ((to (nth 1 (car downloads))))
+              (unwind-protect
+                  (progn
+                    (should (equal name (file-name-nondirectory to)))
+                    (should (file-in-directory-p to temporary-file-directory))
+                    (should (equal to (expand-file-name to))))
+                (delete-directory (file-name-directory to)))))
+          ;; No file to name the copy after, and no block to fetch it through.
+          (dolist (request (list (rexel-test--perform "file:///tmp/")
+                                 (rexel-test--perform "file:///tmp/..")
+                                 (rexel-test--perform url nil nil "block:other")))
+            (setq sent nil downloads nil)
+            (rexel--on-event conn request)
+            (should-not downloads)
+            (should (rexel-test--refused-p sent))))))))
+
+(ert-deftest rexel-test-open-file-asks-by-name ()
+  "The question names the file that is visited, not its URL."
+  (dolist (case '((nil nil "/tmp/a b/ä.txt")
+                  ("box" "/ssh:box:" "/ssh:box:/tmp/a b/ä.txt")
+                  ("far" nil "a copy of /tmp/a b/ä.txt")))
+    (let ((asked nil))
+      (rexel-test--opening sent _buf _browsed
+          (lambda (prompt) (setq asked prompt) nil)
+        (let ((rexel-open-urls 'ask)
+              (rexel-tramp-hosts (and (nth 1 case)
+                                      (list (cons (nth 0 case) (nth 1 case))))))
+          (setf (rexel--conn-host rexel--conn) (nth 0 case))
+          (rexel--on-event
+           rexel--conn
+           (rexel-test--perform "file:///tmp/x/%2e%2e/a%20b/%C3%A4.txt"))
+          (should (string-suffix-p (format " asks to open %s; open it? " (nth 2 case))
+                                   asked))
+          (should (rexel-test--refused-p sent)))))))
+
 (provide 'rexel-test)
 ;;; rexel-test.el ends here

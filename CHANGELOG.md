@@ -4,6 +4,13 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Added
+- `rex open URL` in a block opens the link with `browse-url`, a link to
+  localhost through a forward of its port, and `rex open FILE` visits
+  the file in Emacs.  Rexel asks first; `rexel-open-urls` set to `t`
+  opens what a program on the server's machine asks for unasked, and
+  `nil` refuses.
+
 ## [0.7.0] — 2026-11-30
 
 ### Added

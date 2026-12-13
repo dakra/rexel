@@ -1145,5 +1145,19 @@ Another client makes it and disconnects."
                            (label . ,label))
                          conn)))))
 
+;;; Opening URLs and files
+
+(defun rexel-elate-owned-p ()
+  "Return non-nil when this Emacs owns the block, as `rex open' in it asks."
+  (with-current-buffer (rexel-elate-block)
+    (equal rexel--owner (rexel--conn-client-id rexel--conn))))
+
+(defun rexel-elate-visiting (name)
+  "Return the buffer that visits a file named NAME in any directory, or nil."
+  (seq-find (lambda (buffer)
+              (when-let* ((file (buffer-file-name buffer)))
+                (equal name (file-name-nondirectory file))))
+            (buffer-list)))
+
 (provide 'rexel-setup)
 ;;; rexel-setup.el ends here

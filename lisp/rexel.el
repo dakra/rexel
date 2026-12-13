@@ -37,6 +37,9 @@
 ;; forward.  `rexel-port-forward-reverse' forwards a port of this machine
 ;; to the block's.  That is in rexel-port-forward.el.
 ;;
+;; `rex open' in a block opens a link in this machine's browser and
+;; visits a file in Emacs, as `rexel-open-urls' allows.
+;;
 ;; Both connections are WebSockets, on a server's Unix socket or on its
 ;; network address, such as the one Rex's built-in Tailscale gives it.
 ;; A server at an ssh:// address is reached through ssh, which forwards
@@ -177,6 +180,21 @@ block: a killed buffer, `rexel-close-block', a shell that exits, or
 another Rex client.  A session with a block outside of every tab is not
 empty.  With nil the session stays on the server without a tab."
   :type 'boolean)
+
+(defcustom rexel-open-urls 'ask
+  "What happens when a program on a server's machine asks to open a URL here.
+`rex open' in a block asks, and so does a program that starts the BROWSER
+a Rex terminal of a Linux server sets.  `ask' asks first.  With t, what
+a program on the server's machine asks for is opened, and another Rex
+client's request asks first.  nil refuses.
+An http or https URL opens with `browse-url', and a link to localhost
+as one in the program's block buffer does; see
+`rexel-port-forward-links'.  A file is visited as any file is, with the
+major mode and the file-local variables its name and contents choose.
+Anything else is refused."
+  :type '(choice (const :tag "Ask" ask)
+                 (const :tag "Open it" t)
+                 (const :tag "Refuse" nil)))
 
 (defvar rexel-prefix-map)
 (defvar rexel-block-mode-map)
@@ -939,7 +957,8 @@ response or repeat a change the view already has."
             (rexel--on-block-event conn inner-payload))
            ("session_destroyed" (rexel--forget-session conn sid)))))
       ("session_destroyed"
-       (rexel--forget-session conn (alist-get 'session_id payload))))))
+       (rexel--forget-session conn (alist-get 'session_id payload)))
+      ("client_perform_requested" (rexel--on-perform conn payload)))))
 
 
 ;;; Watched writes
@@ -2607,6 +2626,178 @@ They show as the program reported them, without notifying."
    t))
 
 
+;;; Opening URLs and files
+
+;; `rex open' asks the owner of the block it runs in to open its
+;; arguments: `client_perform_requested' with the action
+;; `client.url.open', for a file with a file:// URL.  The server sends a
+;; client one request at a time and gives up on it after the caller's
+;; timeout, by default 10 s.
+
+(defvar rexel--open-asking nil
+  "Non-nil while a prompt of `rexel--on-perform' is open.")
+
+(defun rexel--perform-reply (conn id &optional code message)
+  "Answer request ID of CONN's server: done, or the error CODE with MESSAGE.
+An answer after the caller's timeout fails, which is ignored."
+  (when (rexel--ready-p conn)
+    (condition-case nil
+        (rexel--request conn "client.reply"
+                        `((call_id . ,id)
+                          ,(if code
+                               `(error . ((code . ,code) (message . ,message)))
+                             '(result . :null)))
+                        #'ignore)
+      (error nil))))
+
+(defun rexel--open-target (conn url)
+  "Return what URL, of a request from CONN's server, names, as (KIND . NAME).
+KIND is `url' for an http or https URL, `file' for a file to visit, on
+this machine or under the TRAMP prefix of CONN's server, and `copy' for
+a file to fetch from the server's machine.  NAME is what gets opened,
+and shows in a prompt as it is.  Signal a `user-error' for anything
+else: nothing checks the arguments of an action no client declared."
+  (let ((url (or (ignore-errors (url-encode-url url)) ""))
+        (case-fold-search nil))
+    (unless (string-match-p "\\`\\(?:https?://\\|file:///\\)[!-~]+\\'" url)
+      (user-error "Rexel opens http and https URLs and files only"))
+    (if (not (string-prefix-p "file:" url))
+        (cons 'url url)
+      (let ((path (decode-coding-string (url-unhex-string (substring url 7) t)
+                                        'utf-8))
+            (prefix (rexel--conn-prefix conn)))
+        ;; A control or a format character hides what a name is.
+        (when (seq-some (lambda (char)
+                          (memq (get-char-code-property char 'general-category)
+                                '(Cc Cf Cn Co Cs Zl Zp)))
+                        path)
+          (user-error "Rexel opens no file with such a name"))
+        (let ((file-name-handler-alist nil))
+          (setq path (expand-file-name path "/")))
+        (cond (prefix (cons 'file (concat prefix path)))
+              ((rexel--conn-host conn) (cons 'copy path))
+              ;; A path TRAMP reads as one of another machine.
+              ((file-remote-p path)
+               (user-error "Not a file of this machine: %s" path))
+              (t (cons 'file path)))))))
+
+(defun rexel--open-prompt (conn principal program target)
+  "Return the question whether to open TARGET, of `rexel--open-target'.
+PRINCIPAL asks on CONN's server, with PROGRAM a program on its machine.
+A long name shows without its middle, which keeps who asks in view."
+  (let ((host (rexel--conn-host conn))
+        (display (alist-get 'display principal))
+        (name (cdr target)))
+    (format "%s asks to open %s%s; open it? "
+            (if program
+                (format "A program on %s" (or host "this machine"))
+              (format "%s, a Rex client of %s,"
+                      (if (stringp display)
+                          (truncate-string-to-width
+                           (replace-regexp-in-string "[^ -~]" "?" display) 60)
+                        "Someone")
+                      (if host (format "the server %s" host) "this machine's server")))
+            (if (eq (car target) 'copy) "a copy of " "")
+            (if (> (length name) 400)
+                (format "%s...(%d more characters)...%s" (substring name 0 300)
+                        (- (length name) 400) (substring name -100))
+              name))))
+
+(defun rexel--on-perform (conn payload)
+  "Answer PAYLOAD, a request from a client of CONN's server to act here.
+The one action is `client.url.open'; see `rexel-open-urls'."
+  (let* ((id (alist-get 'call_id payload))
+         (principal (alist-get 'principal (alist-get 'requester payload)))
+         ;; A program on the server's machine, as `rex open' in a block is.
+         (program (member (alist-get 'kind principal) '("peer" "windows_peer"))))
+    (if (not (equal (alist-get 'action payload) "client.url.open"))
+        (rexel--perform-reply conn id "not_supported"
+                              "rexel opens URLs and files, nothing else")
+      (condition-case err
+          (let* ((target (rexel--open-target
+                          conn (ignore-errors
+                                 (alist-get 'url (alist-get 'args payload)))))
+                 (open (lambda ()
+                         (rexel--open conn id target
+                                      (alist-get 'block_id payload)))))
+            (cond
+             ((null rexel-open-urls)
+              (user-error "Rexel is set to open nothing (rexel-open-urls)"))
+             ((and (eq rexel-open-urls t) program)
+              (rexel--prompt-later open))
+             (rexel--open-asking
+              (user-error "Rexel is still asking about an earlier request"))
+             (t
+              (setq rexel--open-asking t)
+              (rexel--prompt-later
+               (lambda ()
+                 (pcase (unwind-protect
+                            (condition-case err
+                                ;; The question comes while the user may be
+                                ;; typing: no single key answers it.
+                                (let ((use-short-answers nil))
+                                  (yes-or-no-p (rexel--open-prompt
+                                                conn principal program target)))
+                              (quit nil)
+                              ;; As with the minibuffer in use.
+                              (error err))
+                          (setq rexel--open-asking nil))
+                   ('t (funcall open))
+                   ('nil (rexel--perform-reply conn id "refused"
+                                               "Declined in Emacs"))
+                   (err (rexel--perform-reply conn id "refused"
+                                              (error-message-string err)))))))))
+        (error
+         (rexel--perform-reply conn id "refused" (error-message-string err)))))))
+
+(defun rexel--open (conn id target bid)
+  "Open TARGET, of `rexel--open-target', and answer request ID of CONN's server.
+BID is the block the request came from.  A link opens as one in the
+block's buffer does, and a copy of a file is fetched through the block."
+  (let ((buffer (gethash bid (rexel--conn-blocks conn)))
+        (name (cdr target)))
+    (condition-case err
+        (progn
+          (pcase (car target)
+            ('file
+             ;; A pipe or a device has no end to read up to.
+             (unless (file-regular-p name)
+               (user-error "Not a file: %s" name))
+             (pop-to-buffer (find-file-noselect name)))
+            ('copy
+             (let ((base (file-name-nondirectory name)))
+               (when (string-empty-p base)
+                 (user-error "Not a file: %s" name))
+               (unless (buffer-live-p buffer)
+                 (user-error "Rexel shows no block to fetch %s through" name))
+               (with-current-buffer buffer
+                 (rexel--download
+                  name
+                  (concat (file-name-as-directory (make-temp-file "rexel-" t))
+                          base)
+                  (lambda (file)
+                    (rexel--prompt-later
+                     (lambda () (pop-to-buffer (find-file-noselect file)))))))))
+            ('url
+             (cond
+              ((buffer-live-p buffer)
+               (with-current-buffer buffer (browse-url name)))
+              ;; On this machine the link leads to another program.
+              ((and (rexel--conn-host conn) rexel-port-forward-links
+                    (string-match-p (car rexel--forward-handler) name))
+               (user-error "Rexel shows no block to forward the port of %s through"
+                           name))
+              ;; Another block's buffer would forward a link to localhost.
+              (t (with-temp-buffer (browse-url name))))))
+          (rexel--perform-reply conn id))
+      (quit (rexel--perform-reply conn id "refused" "Quit in Emacs"))
+      (user-error
+       (rexel--perform-reply conn id "refused" (error-message-string err)))
+      (error
+       (message "rexel: cannot open %s: %s" name (error-message-string err))
+       (rexel--perform-reply conn id "internal" "Emacs could not open it")))))
+
+
 ;;; For other packages
 
 (defun rexel--buffer-value (variable buffer)
