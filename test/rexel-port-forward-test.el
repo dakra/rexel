@@ -187,15 +187,53 @@ Return the entry of `rexel-test--opened' for the connection this opens."
     (should (equal '(3000) (mapcar #'car rexel--ports)))))
 
 (ert-deftest rexel-test-forward-parse-target ()
-  (should (equal '("localhost" . 5173) (rexel--forward-parse-target "5173")))
-  (should (equal '("db" . 5432) (rexel--forward-parse-target "db:5432")))
-  (should (equal '("localhost" . 80) (rexel--forward-parse-target "[::1]:80")))
-  (should (equal '("localhost" . 3000)
-                 (rexel--forward-parse-target "http://127.0.0.1:3000/app")))
-  (should (equal '("db.internal" . 443)
-                 (rexel--forward-parse-target "https://db.internal/x")))
-  (dolist (bad '("" "vite" "db:" "0" "70000" "db:99999"))
+  (pcase-dolist (`(,string . ,target)
+                 '(("5173" "localhost" 5173 nil)
+                   ("db:5432" "db" 5432 nil)
+                   ("[::1]:80" "localhost" 80 nil)
+                   ("[2001:db8::1]:5432" "2001:db8::1" 5432 nil)
+                   ("http://127.0.0.1:3000/app" "localhost" 3000 nil)
+                   ("https://db.internal/x" "db.internal" 443 nil)
+                   ;; A socket.
+                   ("/run/app.sock" nil "/run/app.sock" nil)
+                   ("~/app.sock" nil "~/app.sock" nil)
+                   ;; Where to listen.
+                   ("8080:3000" "localhost" 3000 8080)
+                   ("8080:db:5432" "db" 5432 8080)
+                   ("8080:[::1]:80" "localhost" 80 8080)
+                   ("8080:[2001:db8::1]:5432" "2001:db8::1" 5432 8080)
+                   ("8080:/run/app.sock" nil "/run/app.sock" 8080)
+                   ("/tmp/d.sock:/var/run/docker.sock"
+                    nil "/var/run/docker.sock" "/tmp/d.sock")
+                   ("~/app.sock:3000" "localhost" 3000 "~/app.sock")
+                   ("/tmp/pg.sock:db:5432" "db" 5432 "/tmp/pg.sock")
+                   ("8080:http://127.0.0.1:3000/app" "localhost" 3000 8080)
+                   ("/tmp/w.sock:https://db.internal/x"
+                    "db.internal" 443 "/tmp/w.sock")))
+    (should (equal target (rexel--forward-parse-target string))))
+  (dolist (bad '("" "vite" "db:" "0" "70000" "db:99999" "0:3000" "70000:3000"
+                 "/a:/b:/c" "8080:" ":3000" "localhost:3000/app"
+                 ;; An address without its brackets.
+                 "::1:80" "fe80::1:80" "2001:db8::1:5432" "8080:9090:db:1"))
     (should-not (rexel--forward-parse-target bad))))
+
+(ert-deftest rexel-test-forward-socket ()
+  "A socket's path is absolute or from ~/, which is this user's only here."
+  (should (equal "/run/app.sock" (rexel--forward-socket "/run/app.sock" nil)))
+  (should (equal "~/app.sock" (rexel--forward-socket "~/app.sock" nil)))
+  (should (equal (expand-file-name "~/app.sock")
+                 (rexel--forward-socket "~/app.sock" t)))
+  (let ((home (expand-file-name "~/app.sock"))
+        (default-directory "/ssh:elsewhere:/tmp/"))
+    (should (equal home (rexel--forward-socket "~/app.sock" t)))
+    (should (equal "/run/app.sock" (rexel--forward-socket "/run/app.sock" t))))
+  (should (equal 8080 (rexel--forward-socket 8080 t)))
+  (should-not (rexel--forward-socket nil nil))
+  (dolist (local '(nil t))
+    (should-error (rexel--forward-socket "run/app.sock" local) :type 'user-error)
+    (should-error (rexel--forward-socket "./app.sock" local) :type 'user-error))
+  (dolist (remote '("/ssh:elsewhere:/tmp/app.sock" "/tmp/../ssh:elsewhere:/app.sock"))
+    (should-error (rexel--forward-socket remote t) :type 'user-error)))
 
 
 ;;; Forwards
@@ -1169,6 +1207,34 @@ known yet."
           (should (= local (rexel--forward-listen-port (car rexel--forwards))))
           (should-not rexel--forward-remembered))))))
 
+(ert-deftest rexel-test-ports-update-remembers-each-forward-of-a-port ()
+  "The forwards of a port that closed open again where they listened."
+  (rexel-test--with-forwards sent buf
+    (let* ((rexel-port-forward-when-port-closes 'remember)
+           (rexel-port-forward-new-ports nil)
+           (inhibit-message t)
+           (kill-ring nil)
+           (port (rexel-test--free-port))
+           (other (rexel-test--free-port)))
+      (rexel--ports-update (rexel-test--ports (list port)))
+      (rexel-port-forward port)
+      (rexel-port-forward port nil other)
+      (should (= 2 (length rexel--forwards)))
+      (rexel--ports-update (rexel-test--ports))
+      (should-not rexel--forwards)
+      (rexel--ports-update (rexel-test--ports (list port)))
+      (should (equal (sort (list port other) #'<)
+                     (sort (mapcar #'rexel--forward-listen-port rexel--forwards)
+                           #'<)))
+      (should-not rexel--forward-remembered)
+      ;; A port forwarded by hand while it was closed has that forward alone.
+      (rexel--ports-update (rexel-test--ports))
+      (should (cdr (assq port rexel--forward-remembered)))
+      (rexel-port-forward port)
+      (rexel--ports-update (rexel-test--ports (list port)))
+      (should (= 1 (length rexel--forwards)))
+      (should-not rexel--forward-remembered))))
+
 (ert-deftest rexel-test-ports-update-leaves-other-forwards ()
   "A forward to a port the server never listed stays, as does one elsewhere."
   (rexel-test--with-forwards sent buf
@@ -1394,7 +1460,8 @@ known yet."
       (cl-letf (((symbol-function 'read-string)
                  (lambda (string &rest _) (setq prompt string) "http://127.0.0.1:3000/app")))
         (call-interactively #'rexel-port-forward-reverse))
-      (should (equal "Forward from studio to port, host:port or URL: " prompt))
+      (should (equal "Forward from studio to port, host:port, URL or socket: "
+                     prompt))
       (let ((forward (car rexel--forwards)))
         (should (rexel--forward-reverse forward))
         (should (equal '("localhost" . 3000)
@@ -1776,6 +1843,249 @@ answer to its `info', as the session's blocks.  The listen tunnels are
                    messages))
     (should (equal "block:tunnel" (rexel-test--closed-block sent)))
     (should-not rexel--forwards)))
+
+;;; Unix sockets
+
+(ert-deftest rexel-test-forward-to-a-socket ()
+  "A forward to a socket of the server's machine listens on a free port."
+  (rexel-test--with-forwards sent buf
+    (let ((inhibit-message t)
+          (kill-ring nil))
+      (rexel-port-forward "/run/app.sock")
+      (let* ((forward (car rexel--forwards))
+             (local (rexel--forward-listen-port forward))
+             (payload (alist-get 'payload (car sent))))
+        (should (integerp local))
+        (should (equal "com.superlogical.tunnel.dial" (alist-get 'flavor payload)))
+        (should (equal `((path . "/run/app.sock")
+                         (client_address . ,(format "127.0.0.1:%d" local)))
+                       (alist-get 'options payload)))
+        (should (equal (format "rexel %d:/run/app.sock" local)
+                       (alist-get 'label payload)))
+        (should (equal (list (format "http://localhost:%d/" local)) kill-ring))
+        (should (equal (format "http://localhost:%d/ forwards to /run/app.sock on studio"
+                               local)
+                       (rexel--forward-describe forward)))
+        ;; The socket has one forward.
+        (rexel-port-forward "/run/app.sock")
+        (should (equal (list forward) rexel--forwards))
+        ;; It is no port that could close.
+        (rexel-test--tunnel rexel--conn sent)
+        (rexel--ports-update (rexel-test--ports '(3000)))
+        (rexel--ports-update (rexel-test--ports))
+        (should (equal (list forward) rexel--forwards))
+        (should-error (rexel-port-forward "run/app.sock") :type 'user-error)
+        (should (= 1 (rexel-test--count "session.new_block" sent)))))))
+
+(ert-deftest rexel-test-forward-listens-on-a-socket ()
+  "A forward asked to listen on a socket makes it for this user and removes it."
+  (rexel-test--with-forwards sent buf
+    (let* ((inhibit-message t)
+           (kill-ring nil)
+           (dir (make-temp-file "rexel-test-" t))
+           (path (expand-file-name "l.sock" dir)))
+      (unwind-protect
+          (progn
+            ;; A socket nothing listens on is replaced.
+            (delete-process (make-network-process
+                             :name "rexel-test-stale" :server t :family 'local
+                             :service path :noquery t))
+            (should (file-exists-p path))
+            (rexel-port-forward 5432 "db" path)
+            (let* ((forward (car rexel--forwards))
+                   (payload (alist-get 'payload (car sent))))
+              (should (equal path (rexel--forward-listen-port forward)))
+              (should (equal "srw-------"
+                             (file-attribute-modes (file-attributes path))))
+              (should (equal `((host . "db") (port . 5432) (client_address . ,path))
+                             (alist-get 'options payload)))
+              (should (equal (format "rexel %s:db:5432" path)
+                             (alist-get 'label payload)))
+              (should (equal (list path) kill-ring))
+              (should (equal (format "%s forwards to db:5432 on studio" path)
+                             (rexel--forward-describe forward)))
+              ;; Its own socket is not asked whether a program listens, by
+              ;; whichever name.
+              (make-symbolic-link dir (concat dir "-link"))
+              (dolist (name (list path (expand-file-name
+                                        "l.sock" (concat dir "-link"))))
+                (should-error (rexel-port-forward 5433 "db" name)
+                              :type 'user-error))
+              (accept-process-output nil 0.05)
+              (should-not (rexel--forward-relays forward))
+              (should (= 1 (length sent)))
+              ;; A connection to it gets a stream.
+              (rexel-test--tunnel rexel--conn sent)
+              (let ((client (make-network-process
+                             :name "rexel-test-client" :family 'local
+                             :service path :coding 'binary :noquery t)))
+                (process-send-string client "ask")
+                (rexel-test--until (lambda () (rexel-test--find "data.connect" sent)))
+                (delete-process client))
+              ;; Asked for again, it is the same forward.
+              (rexel-port-forward 5432 "db" path)
+              (should (equal (list forward) rexel--forwards))
+              ;; A file is left alone, and a directory has to exist.
+              (let ((file (expand-file-name "file" dir)))
+                (write-region "" nil file nil 'silent)
+                (should-error (rexel-port-forward 5433 "db" file) :type 'user-error)
+                (should (file-exists-p file)))
+              (should-error (rexel-port-forward
+                             5433 "db" (expand-file-name "none/l.sock" dir))
+                            :type 'user-error)
+              (should (equal (list forward) rexel--forwards))
+              ;; A link to the target needs a port to open on.
+              (let ((other (rexel--forward-open "db" 5432)))
+                (should-not (eq other forward))
+                (should (integerp (rexel--forward-listen-port other))))
+              (rexel--forward-close forward)
+              (should-not (file-exists-p path))))
+        (delete-file (concat dir "-link"))
+        (delete-directory dir t)))))
+
+(ert-deftest rexel-test-forward-leaves-a-socket-it-cannot-ask ()
+  "Only a refused connection takes a socket for unused."
+  (rexel-test--with-forwards sent buf
+    (let* ((dir (make-temp-file "rexel-test-" t))
+           (path (expand-file-name "l.sock" dir))
+           (connect (symbol-function 'make-network-process)))
+      (unwind-protect
+          (progn
+            (delete-process (make-network-process
+                             :name "rexel-test-stale" :server t :family 'local
+                             :service path :noquery t))
+            ;; As for a path too long to connect to.
+            (cl-letf (((symbol-function 'make-network-process)
+                       (lambda (&rest args)
+                         (if (plist-get args :server)
+                             (apply connect args)
+                           (error "Service name too long")))))
+              (should-error (rexel-port-forward 5432 "db" path)
+                            :type 'user-error))
+            (should (file-exists-p path))
+            (should-not rexel--forwards))
+        (delete-directory dir t)))))
+
+(ert-deftest rexel-test-forward-leaves-a-socket-in-use ()
+  "A socket a program listens on is left alone, whether or not it lets us in."
+  (rexel-test--with-forwards sent buf
+    (let* ((target (rexel-test--agent))
+           (path (process-get target :socket)))
+      (unwind-protect
+          (dolist (modes '(#o600 0))
+            (set-file-modes path modes)
+            (should-error (rexel-port-forward 5432 "db" path) :type 'user-error)
+            (should (file-exists-p path))
+            (should-not rexel--forwards)
+            (should-not sent))
+        (set-file-modes path #o600)
+        (rexel-test--agent-delete target)))))
+
+(ert-deftest rexel-test-forward-to-a-port-listens-where-asked ()
+  "A forward asked for a port listens there, beside one that was not."
+  (rexel-test--with-forwards sent buf
+    (let* ((inhibit-message t)
+           (kill-ring nil)
+           (port (rexel-test--free-port))
+           (listen (rexel-test--free-port)))
+      (rexel-port-forward port nil listen)
+      (let ((forward (car rexel--forwards)))
+        (should (= listen (rexel--forward-listen-port forward)))
+        (should (equal (format "rexel %d:localhost:%d" listen port)
+                       (alist-get 'label (alist-get 'payload (car sent)))))
+        (rexel-port-forward port nil listen)
+        (should (equal (list forward) rexel--forwards))
+        ;; Without a port to listen on it is the forward the target has.
+        (rexel-port-forward port)
+        (should (equal (list forward) rexel--forwards))
+        ;; A forward listens where it does, asked or not.
+        (let ((other (rexel-test--free-port)))
+          (rexel-port-forward other)
+          (rexel-port-forward other nil other)
+          (should (= 2 (length rexel--forwards)))
+          (rexel--forward-close (car rexel--forwards)))
+        ;; Another port is another forward.
+        (rexel-port-forward port nil (rexel-test--free-port))
+        (should (= 2 (length rexel--forwards)))))))
+
+(ert-deftest rexel-test-reverse-forward-listens-on-a-socket ()
+  "A reverse forward asked for a socket has the server listen on it."
+  (rexel-test--with-forwards sent buf
+    (let ((inhibit-message t)
+          (kill-ring nil)
+          (conn rexel--conn))
+      (setf (rexel--conn-client-id conn) "client:me")
+      (rexel-port-forward-reverse 3000 nil "~/app.sock")
+      (let* ((forward (car rexel--forwards))
+             (payload (alist-get 'payload (car sent))))
+        (should (equal "com.superlogical.tunnel.listen" (alist-get 'flavor payload)))
+        (should (equal '((path . "~/app.sock") (client_target . "localhost:3000"))
+                       (alist-get 'options payload)))
+        (should (equal "rexel -R ~/app.sock:localhost:3000"
+                       (alist-get 'label payload)))
+        (should (equal "reverse forward from ~/app.sock on studio"
+                       (rexel--forward-name forward)))
+        (should-not kill-ring)
+        (rexel-test--tunnel conn sent)
+        (should (equal "~/app.sock" (rexel--forward-listen-port forward)))
+        (should (equal '("~/app.sock") kill-ring))
+        (should (equal "~/app.sock on studio forwards to port 3000 here"
+                       (rexel--forward-describe forward)))
+        (should-not (rexel-test--find "com.superlogical.tunnel.info" sent))
+        ;; Asked for again, it is shown.
+        (setq kill-ring nil)
+        (rexel-port-forward-reverse 3000 nil "~/app.sock")
+        (should (equal '("~/app.sock") kill-ring))
+        (should (equal (list forward) rexel--forwards))
+        ;; A socket in use is not traded for a port.
+        (setq sent nil)
+        (rexel-port-forward-reverse 3001 nil "/run/taken.sock")
+        (rexel-test--respond conn (car sent) nil
+                             '((code . "conflict") (message . "address already in use")))
+        (should (= 1 (rexel-test--count "session.new_block" sent)))
+        (should (equal (list forward) rexel--forwards))
+        (should-error (rexel-port-forward-reverse 3001 nil "app.sock")
+                      :type 'user-error)))))
+
+(ert-deftest rexel-test-reverse-forward-to-a-socket ()
+  "A reverse forward to a socket of this machine listens on a port the server picks."
+  (rexel-test--with-forwards sent buf
+    (let* ((inhibit-message t)
+           (kill-ring nil)
+           (conn rexel--conn)
+           (target (rexel-test--agent))
+           (socket (process-get target :socket)))
+      (unwind-protect
+          (progn
+            (setf (rexel--conn-client-id conn) "client:me")
+            (rexel-port-forward-reverse socket)
+            (let* ((forward (car rexel--forwards))
+                   (payload (alist-get 'payload (car sent))))
+              (should (equal `((port . 0) (client_target . ,socket))
+                             (alist-get 'options payload)))
+              (rexel-test--tunnel conn sent)
+              (rexel-test--respond
+               conn (rexel-test--find "com.superlogical.tunnel.info" sent)
+               '((flavor . "listen") (connections . 0) (address . "127.0.0.1:40005")))
+              (should (= 40005 (rexel--forward-listen-port forward)))
+              (should (equal '("http://localhost:40005/") kill-ring))
+              (should (equal (format "port 40005 on studio forwards to %s here" socket)
+                             (rexel--forward-describe forward)))
+              ;; A connection the tunnel accepted reaches the socket.
+              (rexel-test--requested conn "conn:9")
+              (let ((open (rexel-test--relay-welcome conn sent)))
+                (rexel-test--relay-message open "ask")
+                (rexel-test--until (lambda () (process-get target :accepted)))
+                (let ((accepted (car (process-get target :accepted))))
+                  (rexel-test--until
+                   (lambda () (equal "ask" (process-get accepted :got))))))
+              ;; The server can be asked for a port and for a socket too.
+              (setq sent nil)
+              (rexel-port-forward-reverse socket nil 9000)
+              (should (equal `((port . 9000) (client_target . ,socket))
+                             (alist-get 'options (alist-get 'payload (car sent)))))
+              (should (= 2 (length rexel--forwards)))))
+        (rexel-test--agent-delete target)))))
 
 (provide 'rexel-port-forward-test)
 ;;; rexel-port-forward-test.el ends here

@@ -582,6 +582,8 @@ The window shows its own buffer again afterwards."
   (when rexel-elate-port
     (rexel-elate-relay-stop 'tcp))
   (rexel-elate-agent-stop)
+  (when rexel-elate--socket-dir
+    (ignore-errors (delete-directory rexel-elate--socket-dir t)))
   (ignore-errors (delete-directory rexel-elate-files-dir t))
   t)
 
@@ -967,12 +969,14 @@ sees it unchanged."
 (defun rexel-elate-server-file ()
   "Return the script of the HTTP server the scenarios run in a block.
 It answers GET /file/PATH with the file PATH, any other GET with
-\"served PORT PATH\", and a POST with the MD5 of what was posted."
+\"served PORT PATH\", and a POST with the MD5 of what was posted.  It
+listens on the port it is given, or on the Unix socket of that path."
   (let ((file (expand-file-name "serve.py" rexel-elate-files-dir)))
     (unless (file-exists-p file)
       (make-directory rexel-elate-files-dir t)
       (with-temp-file file
-        (insert "import hashlib, http.server, sys, urllib.parse
+        (insert "import hashlib, http.server, socketserver, sys, urllib.parse
+where = sys.argv[1]
 class H(http.server.BaseHTTPRequestHandler):
     def log_message(self, *a): pass
     def reply(self, body):
@@ -984,7 +988,7 @@ class H(http.server.BaseHTTPRequestHandler):
         if self.path.startswith('/file/'):
             self.reply(open(urllib.parse.unquote(self.path[5:]), 'rb').read())
         else:
-            self.reply(('served %d %s\\n' % (self.server.server_port, self.path)).encode())
+            self.reply(('served %s %s\\n' % (where, self.path)).encode())
     def do_POST(self):
         n = int(self.headers['Content-Length'])
         h = hashlib.md5()
@@ -993,19 +997,25 @@ class H(http.server.BaseHTTPRequestHandler):
             h.update(d)
             n -= len(d)
         self.reply(('md5 %s\\n' % h.hexdigest()).encode())
-http.server.ThreadingHTTPServer(('127.0.0.1', int(sys.argv[1])), H).serve_forever()
+class U(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
+    daemon_threads = True
+if '/' in where:
+    U(where, H).serve_forever()
+else:
+    http.server.ThreadingHTTPServer(('127.0.0.1', int(where)), H).serve_forever()
 ")))
     file))
 
 (defun rexel-elate-serve (port)
   "Start the HTTP server of `rexel-elate-server-file' on PORT in the block.
-It runs as a background job of the block's shell."
-  (rexel-elate-send (format "python3 %s %d &\n"
+PORT can be the path of a Unix socket.  It runs as a background job of
+the block's shell."
+  (rexel-elate-send (format "python3 %s %s &\n"
                             (shell-quote-argument (rexel-elate-server-file)) port)))
 
 (defun rexel-elate-serve-stop (port)
   "Stop the block's HTTP server on PORT."
-  (rexel-elate-send (format "pkill -f 'serve.py %d'\n" port)))
+  (rexel-elate-send (format "pkill -f 'serve.py %s'\n" port)))
 
 (defun rexel-elate-listed-p (port)
   "Return non-nil when the server listed PORT for the block."
@@ -1017,7 +1027,7 @@ It runs as a background job of the block's shell."
 With REVERSE, return the reverse forward to PORT of this machine once
 the server listens for it."
   (seq-find (lambda (forward)
-              (and (eql port (rexel--forward-port forward))
+              (and (equal port (rexel--forward-port forward))
                    (rexel--forward-block forward)
                    (if reverse
                        (and (rexel--forward-reverse forward)
@@ -1034,28 +1044,55 @@ the server listens for it."
   (rexel--forward-listen-port (rexel-elate-forward port t)))
 
 (defun rexel-elate-serve-here (port)
-  "Start the HTTP server of `rexel-elate-server-file' on PORT, run by Emacs."
-  (make-process :name (format "rexel-elate-serve-%d" port) :noquery t
+  "Start the HTTP server of `rexel-elate-server-file' on PORT, run by Emacs.
+PORT can be the path of a Unix socket."
+  (make-process :name (format "rexel-elate-serve-%s" port) :noquery t
                 :command (list "python3" (rexel-elate-server-file)
-                               (number-to-string port))))
+                               (format "%s" port))))
 
 (defun rexel-elate-serve-here-stop (port)
   "Stop the HTTP server Emacs runs on PORT."
-  (delete-process (format "rexel-elate-serve-%d" port)))
+  (delete-process (format "rexel-elate-serve-%s" port)))
 
 (defun rexel-elate-listening-p (port)
-  "Return non-nil when a program accepts connections on PORT of this machine."
+  "Return non-nil when a program accepts connections on PORT of this machine.
+PORT can be the path of a Unix socket."
   (ignore-errors
-    (delete-process (make-network-process :name "rexel-elate-probe" :noquery t
-                                          :host "127.0.0.1" :service port))
+    (delete-process
+     (apply #'make-network-process :name "rexel-elate-probe" :noquery t
+            (if (stringp port)
+                (list :family 'local :service port)
+              (list :host "127.0.0.1" :service port))))
     t))
+
+(defvar rexel-elate--socket-dir nil
+  "The directory `rexel-elate-socket-dir' made.")
+
+(defun rexel-elate-socket-dir ()
+  "Make a directory for the Unix sockets of a scenario and return it.
+Its name is short, as the path of a socket has to be."
+  (setq rexel-elate--socket-dir
+        (file-name-as-directory (make-temp-file "/tmp/rexel-elate-sock" t))))
+
+(defun rexel-elate-private-socket-p (path)
+  "Return non-nil when PATH is a socket only its owner can connect to."
+  (equal "srw-------" (file-attribute-modes (file-attributes path))))
+
+(defun rexel-elate--curl-url (port path)
+  "Return curl's arguments for PATH on PORT, a port or a Unix socket's path."
+  (if (stringp port)
+      (list "--unix-socket" port (concat "http://x" path))
+    (list (format "http://127.0.0.1:%d%s" port path))))
 
 (defun rexel-elate-block-curl (tag port path &rest args)
   "Type a curl of PATH on PORT of the block's machine, with ARGS, into the block.
-The terminal shows curl's output and then \"TAG=\" and its exit status."
+PORT can be the path of a Unix socket.  The terminal shows curl's output
+and then \"TAG=\" and its exit status."
   (rexel-elate-send
-   (format "curl -s -m 60 %s http://127.0.0.1:%d%s; echo %s=$?\n"
-           (mapconcat #'shell-quote-argument args " ") port path tag)))
+   (format "curl -s -m 60 %s %s; echo %s=$?\n"
+           (mapconcat #'shell-quote-argument args " ")
+           (mapconcat #'identity (rexel-elate--curl-url port path) " ")
+           tag)))
 
 (defun rexel-elate-tunnels ()
   "Return the (LABEL . OWNER) of the tunnel blocks in the block's session."
@@ -1088,9 +1125,9 @@ The terminal shows curl's output and then \"TAG=\" and its exit status."
                    (kill-buffer buf))))))
 
 (defun rexel-elate-get (port path &rest args)
-  "Request PATH from PORT of this machine with curl and its ARGS."
-  (apply #'rexel-elate-curl
-         (append args (list (format "http://127.0.0.1:%d%s" port path)))))
+  "Request PATH from PORT of this machine with curl and its ARGS.
+PORT can be the path of a Unix socket."
+  (apply #'rexel-elate-curl (append args (rexel-elate--curl-url port path))))
 
 (defun rexel-elate-curled (&optional regexp)
   "Return non-nil once curl ended, with output matching REGEXP if given."

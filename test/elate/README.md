@@ -87,6 +87,7 @@ does until the relay starts again.
 | `upload.json` | unix, tcp, ssh, tls | `upload-file`, `several`, `empty`, `boundaries`, `symlink`, `names`, `compressed`, `dnd`, `drop`, `yank-media`, `dired`, `seventeen`, `remote-file`, `not-a-file`, `too-large`, `stays-usable`, `slow`, `file-changes`, `cancel`, `after-cancel`, `cancel-idle`, `two-blocks`, `kill-buffer` |
 | `download.json` | local, unix, tcp, ssh, tls | `download-file`, `overwrite`, `sizes`, `names`, `compressed`, `relative`, `complete`, `refusals`, `large`, `cancel`, `visit` |
 | `forward.json` | unix, tcp, ssh | `new-port`, `forward`, `transfer`, `several`, `target`, `close`, `link`, `click`, `port-closes`, `port-closes-options`, `forward-new-ports`, `reverse`, `reverse-transfer`, `reverse-target`, `redial`, `relay-restart`, `reverse-redial`, `reverse-close`, `detach`, `exit`, `kill-buffer` |
+| `socket.json` | unix, tcp, ssh | `to-socket`, `listen-socket`, `listen-port`, `reverse-to-socket`, `reverse-listen-socket`, `reverse-conflict`, `redial`, `close`, `stale`, `move-tab`, `detach`, `exit` |
 | `agent.json` | unix, tcp | `forward`, `again`, `redial`, `replaced`, `replace`, `close`, `detach`, `move`, `last-block` |
 | `open.json` | local, unix | `ask`, `decline`, `unasked`, `localhost`, `file`, `refused` |
 | `local.json` | — | `directory`, `command-running`, `upload-file`, `remote-file`, `drop`, `yank-media`, `exec-shell`, `port-forward` |
@@ -130,6 +131,10 @@ Each scenario's `comment` and its groups' comments say what is checked.
   (`rexel-elate-serve-here`) and `curl` is typed into the block
   (`rexel-elate-block-curl`), which prints its exit status after a tag.  The target
   holds its port on the server's machine too, so the server always picks another one.
+- `socket.json` keeps the sockets of both ends in one directory under `/tmp`
+  (`rexel-elate-socket-dir`): the server's machine is this one, and a socket's path
+  has to be short.  The HTTP server listens on a socket when given a path, and
+  `rexel-elate-get` and `rexel-elate-block-curl` take one in place of a port.
 - `agent.json` starts an ssh agent with a key of its own
   (`rexel-elate-agent-start`) and counts that key in the `ssh-add -l` of the block
   (`rexel-elate-agent-keys`): 1 while the block's ssh reaches the agent, 0 with the

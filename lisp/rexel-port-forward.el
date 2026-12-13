@@ -13,6 +13,8 @@
 ;; forwards the other way: its tunnel block listens on a port of the
 ;; server's machine and has its owner open a data stream for every
 ;; connection, which rexel relays to a target this machine reaches.
+;; A Unix socket can stand in for the port at either end, and
+;; `rexel-forward-ssh-agent' forwards this machine's ssh agent that way.
 ;;
 ;; The server lists the ports the programs of a terminal listen on and
 ;; says when they change; `rexel-port-forward-new-ports' and
@@ -98,11 +100,14 @@ non-nil while BLOCK is taken back after a redial.  LISTENER is the
 process listening on LISTEN-PORT and RELAYS are the connections it
 accepted.  A reverse forward has no LISTENER: BLOCK listens on
 LISTEN-PORT, nil until the server said that it does.
+A Unix socket stands in for a port as its path, a string: PORT, with
+HOST nil, for the target and LISTEN-PORT for where the forward listens.
+WANT is where it was asked to listen, a port or a path, or nil.
 With AGENT, the socket of an ssh agent on this machine, it is a reverse
 forward of that agent to the terminals of SESSION: it has no BUFFER,
 HOST or PORT, and its LISTEN-PORT is t once BLOCK listens."
-  buffer conn session reverse host port listener listen-port block making then
-  taking relays agent)
+  buffer conn session reverse host port listener listen-port want block making
+  then taking relays agent)
 
 (cl-defstruct (rexel--relay (:constructor rexel--make-relay) (:copier nil))
   "One connection to the port of FORWARD, relayed over a data stream.
@@ -131,8 +136,9 @@ server on this machine is, would relay each connection into the next.")
   "The open `rexel--forward's, newest first.")
 
 (defvar-local rexel--forward-remembered nil
-  "The (PORT . LOCAL-PORT) of this block's forwards that closed with their port.
-One is opened again when the block listens on its port again.")
+  "The forwards of this block that closed with their port, as (PORT . LISTENS).
+LISTENS are the ports and sockets they listened on.  They are opened
+again when the block listens on PORT again.")
 
 (defconst rexel--tunnel-creator "com.superlogical.tunnel"
   "Creator name of Rex tunnel blocks.")
@@ -140,14 +146,21 @@ One is opened again when the block listens on its port again.")
 (defconst rexel--loopback-addresses '("127.0.0.1" "::1" "0.0.0.0" "::")
   "Addresses a port is bound to when the machine's localhost reaches it.")
 
-(defun rexel--forward-find (conn host port &optional reverse)
+(defun rexel--forward-find (conn host port &optional reverse listen)
   "Return the forward to PORT on HOST through CONN, or nil.
-With REVERSE it is the reverse forward to there."
+With REVERSE it is the reverse forward to there.  With LISTEN it is the
+one that listens there or was asked to, and else one that listens on a
+port."
   (seq-find (lambda (forward)
               (and (eq conn (rexel--forward-conn forward))
-                   (eql port (rexel--forward-port forward))
+                   (equal port (rexel--forward-port forward))
                    (equal host (rexel--forward-host forward))
-                   (eq (not reverse) (not (rexel--forward-reverse forward)))))
+                   (eq (not reverse) (not (rexel--forward-reverse forward)))
+                   (if listen
+                       (member listen
+                               (list (rexel--forward-want forward)
+                                     (rexel--forward-listen-port forward)))
+                     (not (stringp (rexel--forward-want forward))))))
             rexel--forwards))
 
 (defun rexel--forward-of-block (conn bid)
@@ -158,19 +171,26 @@ With REVERSE it is the reverse forward to there."
             rexel--forwards))
 
 (defun rexel--forward-url (forward)
-  "Return the URL of the port FORWARD listens on, on the machine it does."
-  (format "http://localhost:%d/" (rexel--forward-listen-port forward)))
+  "Return the URL of the port FORWARD listens on, on the machine it does.
+For a socket, return its path."
+  (let ((listen (rexel--forward-listen-port forward)))
+    (if (stringp listen)
+        listen
+      (format "http://localhost:%d/" listen))))
 
 (defun rexel--forward-target (forward)
-  "Return the target of FORWARD as \"port N\", or \"HOST:N\" on another host."
-  (if (equal (rexel--forward-host forward) "localhost")
-      (format "port %d" (rexel--forward-port forward))
-    (format "%s:%d" (rexel--forward-host forward) (rexel--forward-port forward))))
+  "Return the target of FORWARD as \"port N\", or \"HOST:N\" on another host.
+For a socket, return its path."
+  (let ((host (rexel--forward-host forward))
+        (port (rexel--forward-port forward)))
+    (cond ((stringp port) port)
+          ((equal host "localhost") (format "port %d" port))
+          (t (format "%s:%d" host port)))))
 
 (defun rexel--forward-remote (forward)
   "Return the end of FORWARD on its server's machine, as \"port N on NAME\".
-It is the target, the port a reverse forward listens on, or the session
-of an ssh agent forward."
+It is the target, the port or the socket a reverse forward listens on,
+or the session of an ssh agent forward."
   (format "%s on %s"
           (cond ((rexel--forward-agent forward)
                  (let ((sid (rexel--forward-session forward)))
@@ -181,6 +201,8 @@ of an ssh agent forward."
                                sid))))
                 ((not (rexel--forward-reverse forward))
                  (rexel--forward-target forward))
+                ((stringp (rexel--forward-want forward))
+                 (rexel--forward-want forward))
                 ((rexel--forward-listen-port forward)
                  (format "port %d" (rexel--forward-listen-port forward)))
                 (t "a port"))
@@ -201,20 +223,24 @@ of an ssh agent forward."
    ((rexel--forward-reverse forward)
     (format "%s forwards to %s%s" (rexel--forward-remote forward)
             (rexel--forward-target forward)
-            (if (equal (rexel--forward-host forward) "localhost") " here" "")))
+            (if (member (rexel--forward-host forward) '("localhost" nil))
+                " here"
+              "")))
    (t
     (format "%s forwards to %s"
             (rexel--forward-url forward) (rexel--forward-remote forward)))))
 
-(defun rexel--forward-label (forward port)
-  "Return the label of the tunnel block of FORWARD, which listens on PORT.
+(defun rexel--forward-label (forward listen)
+  "Return the label of the tunnel block of FORWARD, which listens on LISTEN.
 It reads as the argument of ssh's -L, and after -R for a reverse forward;
 that of an ssh agent forward names no port.
 `rexel--forward-close-leftovers' knows a block of rexel by its start."
-  (if (rexel--forward-agent forward)
-      "rexel -R ssh-agent"
-    (format "rexel %s%d:%s:%d" (if (rexel--forward-reverse forward) "-R " "")
-            port (rexel--forward-host forward) (rexel--forward-port forward))))
+  (let ((host (rexel--forward-host forward))
+        (port (rexel--forward-port forward)))
+    (if (rexel--forward-agent forward)
+        "rexel -R ssh-agent"
+      (format "rexel %s%s:%s" (if (rexel--forward-reverse forward) "-R " "")
+              listen (if host (format "%s:%d" host port) port)))))
 
 (defun rexel--forward-port-free-p (port)
   "Return non-nil if nothing accepts connections on PORT of this machine."
@@ -236,35 +262,79 @@ that of an ssh agent forward names no port.
                       t))
                   '(("127.0.0.1" . ipv4) ("::1" . ipv6))))))
 
-(defun rexel--forward-listen (forward preferred)
-  "Return a process listening on 127.0.0.1 for the connections of FORWARD.
-It listens on port PREFERRED, or on a free port when that one is taken."
-  (cl-flet ((listen (service)
-              (make-network-process
-               :name (format "rexel forward %s:%d" (rexel--forward-host forward)
-                             (rexel--forward-port forward))
-               :server t :host "127.0.0.1" :family 'ipv4 :service service
-               :coding 'binary :noquery t :plist (list :forward forward)
-               :filter #'rexel--relay-filter
-               :sentinel #'rexel--relay-sentinel)))
-    (or (and (rexel--forward-port-free-p preferred)
-             (ignore-errors (listen preferred)))
-        (listen t))))
+(defun rexel--forward-free-socket (path)
+  "Delete the Unix socket at PATH of this machine that nothing listens on.
+Signal an error for one that is or may be in use, and for another file."
+  (when-let* ((attributes (file-attributes path)))
+    (cond ((not (eq ?s (aref (file-attribute-modes attributes) 0)))
+           (user-error "%s is no socket" path))
+          ;; A connection to a forward's socket would open a relay.
+          ((seq-some (lambda (forward)
+                       (and (rexel--forward-listener forward)
+                            (stringp (rexel--forward-listen-port forward))
+                            (file-equal-p
+                             path (rexel--forward-listen-port forward))))
+                     rexel--forwards)
+           (user-error "A forward listens on %s" path))
+          ;; A connection that fails for want of permission tells nothing.
+          ((not (file-writable-p path))
+           (user-error "No permission to connect to %s, which may be in use"
+                       path))
+          ;; Only a connection the socket refuses tells that nothing listens.
+          ((condition-case nil
+               (progn
+                 (delete-process
+                  (make-network-process :name "rexel-probe" :family 'local
+                                        :service path :noquery t))
+                 t)
+             (file-error nil))
+           (user-error "A program listens on %s" path))
+          (t (delete-file path)))))
 
-(defun rexel--forward-open (host port &optional local reverse)
+(defun rexel--forward-listen (forward preferred)
+  "Return a process listening on this machine for the connections of FORWARD.
+With PREFERRED a path, it listens on that Unix socket, which only this
+user can connect to, and signals a `user-error' when it cannot.  Else it
+listens on 127.0.0.1, on port PREFERRED, or on a free port when that one
+is taken or nil."
+  (cl-flet ((listen (&rest where)
+              (apply #'make-network-process
+                     :name (concat "rexel " (rexel--forward-name forward))
+                     :server t :coding 'binary :noquery t
+                     :plist (list :forward forward)
+                     :filter #'rexel--relay-filter
+                     :sentinel #'rexel--relay-sentinel
+                     where)))
+    (if (stringp preferred)
+        (condition-case err
+            (progn (rexel--forward-free-socket preferred)
+                   (with-file-modes #o600
+                     (listen :family 'local :service preferred)))
+          (user-error (signal (car err) (cdr err)))
+          (error (user-error "Cannot listen on %s: %s" preferred
+                             (error-message-string err))))
+      (or (and preferred (rexel--forward-port-free-p preferred)
+               (ignore-errors
+                 (listen :host "127.0.0.1" :family 'ipv4 :service preferred)))
+          (listen :host "127.0.0.1" :family 'ipv4 :service t)))))
+
+(defun rexel--forward-open (host port &optional listen reverse)
   "Forward a port of this machine to PORT on HOST; return the forward.
 HOST is as the server of this buffer's block reaches it.  The local port
-is LOCAL, by default PORT, or a free one when that is taken.  With
-REVERSE, forward a port of the server's machine to PORT on HOST as this
-machine reaches it.  A forward the connection has to the target already
-is returned as it is."
-  (or (rexel--forward-find rexel--conn host port reverse)
+is LISTEN, by default PORT, or a free one when that is taken.  With
+REVERSE, forward a port of the server's machine, LISTEN if given, to
+PORT on HOST as this machine reaches it.  PORT, with HOST nil, and
+LISTEN can each be the path of a Unix socket instead.  A forward the
+connection has to the target already is returned as it is; with LISTEN,
+only one that listens there or was asked to."
+  (or (rexel--forward-find rexel--conn host port reverse listen)
       (let ((forward (rexel--make-forward
                       :buffer (current-buffer) :conn rexel--conn
                       :session rexel--session-id :reverse reverse
-                      :host host :port port)))
+                      :host host :port port :want listen)))
         (unless reverse
-          (let ((listener (rexel--forward-listen forward (or local port))))
+          (let ((listener (rexel--forward-listen
+                           forward (or listen (and (integerp port) port)))))
             (setf (rexel--forward-listener forward) listener
                   (rexel--forward-listen-port forward)
                   (process-contact listener :service))))
@@ -275,19 +345,25 @@ is returned as it is."
 (defun rexel--forward-make-block (forward &optional again)
   "Have the server make the tunnel block of FORWARD.
 The connections accepted meanwhile are relayed once it exists.  The
-block of a reverse forward listens on 127.0.0.1, on the port the forward
-had or else its target's number.  After a first `conflict' on a port or
-of an ssh agent forward the block is asked for once more, with AGAIN,
-which leaves the port to the server; any other error closes FORWARD."
+block of a reverse forward listens where the forward did or was asked
+to, else on its target's port number, else on a port the server picks.
+After a first `conflict' on a port or of an ssh agent forward the block
+is asked for once more, with AGAIN, which leaves the port to the server;
+any other error closes FORWARD."
   (let* ((conn (rexel--forward-conn forward))
          (sid (rexel--forward-session forward))
          (reverse (rexel--forward-reverse forward))
          (agent (rexel--forward-agent forward))
          (host (rexel--forward-host forward))
          (port (rexel--forward-port forward))
+         (want (rexel--forward-want forward))
          (listen (cond ((not reverse) (rexel--forward-listen-port forward))
+                       ((stringp want) want)
                        (again 0)
-                       (t (or (rexel--forward-listen-port forward) port))))
+                       (t (or (rexel--forward-listen-port forward) want
+                              (and (integerp port) port) 0))))
+         (target (cond ((stringp port) port)
+                       (port (format "%s:%d" host port))))
          (mark (list nil)))
     (setf (rexel--forward-block forward) nil
           (rexel--forward-taking forward) nil
@@ -298,10 +374,15 @@ which leaves the port to the server; any other error closes FORWARD."
        (flavor . ,(concat rexel--tunnel-creator (if reverse ".listen" ".dial")))
        (options . ,(cond
                     (agent '((ssh_agent . t) (client_target . "ssh-agent")))
-                    (reverse `((port . ,listen)
-                               (client_target . ,(format "%s:%d" host port))))
-                    (t `((host . ,host) (port . ,port)
-                         (client_address . ,(format "127.0.0.1:%d" listen))))))
+                    (reverse `(,(cons (if (stringp listen) 'path 'port) listen)
+                               (client_target . ,target)))
+                    (t `(,@(if (stringp port)
+                               `((path . ,port))
+                             `((host . ,host) (port . ,port)))
+                         (client_address
+                          . ,(if (stringp listen)
+                                 listen
+                               (format "127.0.0.1:%d" listen)))))))
        (label . ,(rexel--forward-label forward listen)))
      (lambda (result err)
        (let ((bid (alist-get 'block_id result))
@@ -319,7 +400,8 @@ which leaves the port to the server; any other error closes FORWARD."
           ((and agent (not again) (equal (alist-get 'code err) "conflict"))
            (rexel--forward-replace-agent forward))
           ;; The port is taken on the server's machine.
-          ((and reverse (not again) (equal (alist-get 'code err) "conflict"))
+          ((and reverse (not again) (integerp listen) (> listen 0)
+                (equal (alist-get 'code err) "conflict"))
            (rexel--forward-make-block forward t))
           (err
            (message "rexel: cannot open the %s: %s"
@@ -330,7 +412,7 @@ which leaves the port to the server; any other error closes FORWARD."
            (rexel--forward-start-relays forward)
            (cond (agent (rexel--forward-listens forward t))
                  ((not reverse))
-                 (again (rexel--forward-ask-port forward))
+                 ((eql listen 0) (rexel--forward-ask-port forward))
                  (t (rexel--forward-listens forward listen))))))))))
 
 (defun rexel--forward-replace-agent (forward)
@@ -381,8 +463,8 @@ may have been closed by now."
 
 (defun rexel--forward-listens (forward port)
   "Note that the block of the reverse FORWARD listens on PORT.
-Show the forward when it did not before."
-  (unless (eql port (cl-shiftf (rexel--forward-listen-port forward) port))
+PORT can be a socket's path.  Show the forward when it did not before."
+  (unless (equal port (cl-shiftf (rexel--forward-listen-port forward) port))
     (rexel--forward-show forward)))
 
 (defun rexel--forward-ready-p (forward)
@@ -422,8 +504,12 @@ still being made is closed when it arrives, and THEN called after that."
   (if (not (memq forward rexel--forwards))
       (when then (funcall then))
     (setq rexel--forwards (delq forward rexel--forwards))
-    (when (process-live-p (rexel--forward-listener forward))
-      (delete-process (rexel--forward-listener forward)))
+    (when-let* ((listener (rexel--forward-listener forward)))
+      (when (process-live-p listener)
+        (delete-process listener))
+      ;; Emacs leaves the file of a socket it listened on.
+      (when (stringp (rexel--forward-listen-port forward))
+        (ignore-errors (delete-file (rexel--forward-listen-port forward)))))
     (mapc #'rexel--relay-close (copy-sequence (rexel--forward-relays forward)))
     (let ((bid (rexel--forward-block forward))
           (conn (rexel--forward-conn forward)))
@@ -615,10 +701,13 @@ One that names another client is ignored."
                      :plist (list :forward forward :relay relay)
                      :filter #'rexel--relay-filter
                      :sentinel #'rexel--relay-sentinel
-                     (if-let* ((agent (rexel--forward-agent forward)))
-                         (list :family 'local :service agent)
-                       (list :host (rexel--forward-host forward)
-                             :service (rexel--forward-port forward))))))
+                     (let ((host (rexel--forward-host forward))
+                           (port (rexel--forward-port forward)))
+                       (if host
+                           (list :host host :service port)
+                         (list :family 'local
+                               :service (or (rexel--forward-agent forward)
+                                            port)))))))
       ;; The server resets a connection whose stream is not opened within
       ;; 30 s, so the stream does not wait for the target.  One to a target
       ;; that cannot be reached is opened too, and ended at once: no
@@ -889,24 +978,32 @@ in it, as `rexel-port-forward-when-port-closes' and
           (let ((port (rexel--forward-port forward))
                 (host (rexel--forward-host forward)))
             (when (and (not (rexel--forward-reverse forward))
+                       (integerp port)
                        (equal host (nth 1 (assq port old)))
                        (not (equal host (nth 1 (assq port ports)))))
               (when (eq rexel-port-forward-when-port-closes 'remember)
-                (setf (alist-get port rexel--forward-remembered)
-                      (rexel--forward-listen-port forward)))
+                (push (rexel--forward-listen-port forward)
+                      (alist-get port rexel--forward-remembered)))
               (rexel--forward-close forward)
               (message "rexel: %s: port %d closed, and its forward"
                        (buffer-name) port)))))
       (pcase-dolist (`(,port ,host ,label) ports)
-        (let ((local (alist-get port rexel--forward-remembered)))
+        (let ((listens (alist-get port rexel--forward-remembered)))
           (cond
-           ((rexel--forward-find rexel--conn host port))
-           ((or local (and (assq port new)
-                           (eq rexel-port-forward-new-ports t)))
+           ((rexel--forward-find rexel--conn host port)
+            (setf (alist-get port rexel--forward-remembered nil t) nil))
+           ((or listens (and (assq port new)
+                             (eq rexel-port-forward-new-ports t)))
             (setf (alist-get port rexel--forward-remembered nil t) nil)
-            (message "rexel: %s"
-                     (rexel--forward-describe
-                      (rexel--forward-open host port local))))
+            (dolist (listen (or listens (list nil)))
+              ;; A socket can be in use by now.
+              (condition-case err
+                  (message "rexel: %s"
+                           (rexel--forward-describe
+                            (rexel--forward-open host port listen)))
+                (user-error
+                 (message "rexel: %s: %s" (buffer-name)
+                          (error-message-string err))))))
            ((and (assq port new) (eq rexel-port-forward-new-ports 'message))
             (push (format "%s listens on port %d" (or label "a program") port)
                   named)))))
@@ -957,64 +1054,114 @@ A connection lost meanwhile asks for the ports when it is back."
 ;;; Commands
 
 (defun rexel--forward-parse-target (string)
-  "Return (HOST . PORT) for STRING, a port, a HOST:PORT or a URL, or nil.
-A port alone, and a name or address of the machine itself, give the host
-\"localhost\"."
-  (let* ((url (and (string-search "://" string) (url-generic-parse-url string)))
+  "Return (HOST PORT LISTEN) for STRING, the target of a forward, or nil.
+The target is a port, a HOST:PORT, a URL or the path of a Unix socket,
+which has a slash; an address with colons is in brackets.  A port
+alone, and a name or address of the machine itself, give the host
+\"localhost\"; a socket gives a nil HOST and its path as PORT.  LISTEN
+is where the forward is to listen, a port or a socket's path before the
+target and a colon, as in the argument of ssh's -L, or nil."
+  (let* ((split (string-match "\\`\\([0-9]+\\|[^:]*/[^:]*\\):\\(.+\\)\\'" string))
+         (listen (and split (match-string 1 string)))
+         (target (if split (match-string 2 string) string))
+         (listen (if (and listen (not (string-search "/" listen)))
+                     (string-to-number listen)
+                   listen))
+         (url (and (string-search "://" target) (url-generic-parse-url target)))
+         (socket (and (not url) (string-search "/" target)))
+         ;; An address with colons needs its brackets, or its start would
+         ;; read as LISTEN.
+         (plain (and (not url) (not socket)
+                     (string-match (concat "\\`\\(?:\\(\\[[^]]+\\]\\|[^:]+\\):\\)?"
+                                           "\\([0-9]+\\)\\'")
+                                   target)))
          (host (cond (url (url-host url))
-                     ((string-match "\\`\\(.+\\):[0-9]+\\'" string)
-                      (match-string 1 string))
-                     (t "localhost")))
+                     (plain (or (match-string 1 target) "localhost"))))
          (port (cond (url (url-port url))
-                     ((string-match "\\(?:\\`\\|:\\)\\([0-9]+\\)\\'" string)
-                      (string-to-number (match-string 1 string)))))
+                     (socket (and (not (string-search ":" target)) target))
+                     (plain (string-to-number (match-string 2 target)))))
          (host (and host (string-trim host "\\[" "\\]"))))
-    (when (and (integerp port) (<= 1 port 65535)
-               host (not (string-empty-p host)))
-      (cons (if (member host rexel--loopback-addresses) "localhost" host)
-            port))))
+    (when (and (if socket
+                   port
+                 (and (integerp port) (<= 1 port 65535)
+                      host (not (string-empty-p host))))
+               (or (not (integerp listen)) (<= 1 listen 65535)))
+      (list (if (member host rexel--loopback-addresses) "localhost" host)
+            port listen))))
+
+(defun rexel--forward-socket (path local)
+  "Return PATH, the path of a Unix socket, as a forward takes it.
+It is absolute or starts at ~/: with LOCAL the home directory of this
+user, and else that of the account the server runs as, which the server
+puts in.  Anything that is no string is returned as it is."
+  (cond ((not (stringp path)) path)
+        ((not (string-match-p "\\`~?/" path))
+         (user-error "Not an absolute path or one from ~/: %s" path))
+        ((not local) path)
+        ;; The buffer's directory can be remote, and a ".." can make a remote
+        ;; name of one that was none.
+        ((let ((expanded (let (file-name-handler-alist)
+                           (expand-file-name path))))
+           (and (not (file-remote-p path)) (not (file-remote-p expanded))
+                expanded)))
+        (t (user-error "Not a path of this machine: %s" path))))
 
 (defun rexel--forward-read-target (&optional reverse)
-  "Read the target of a forward on this block's server; return (HOST . PORT).
-With REVERSE, read the target of a reverse forward from there."
+  "Read the target of a forward on this block's server.
+With REVERSE, read the target of a reverse forward from there.
+Return what `rexel--forward-parse-target' does for it."
   (let ((string (string-trim
                  (read-string
                   (format (if reverse
-                              "Forward from %s to port, host:port or URL: "
-                            "Forward port, host:port or URL on %s: ")
+                              "Forward from %s to port, host:port, URL or socket: "
+                            "Forward port, host:port, URL or socket on %s: ")
                           (rexel--conn-name rexel--conn))))))
     (or (rexel--forward-parse-target string)
-        (user-error "Not a port, a host:port or a URL: %s" string))))
+        (user-error "Not a port, a host:port, a URL or a socket: %s" string))))
 
 (defun rexel--forward-show (forward)
   "Say what FORWARD forwards and put its URL in the kill ring.
-An ssh agent forward has no URL."
+For a socket that is its path.  An ssh agent forward has neither."
   (unless (rexel--forward-agent forward)
     (kill-new (rexel--forward-url forward)))
   (message "rexel: %s" (rexel--forward-describe forward)))
 
 (defun rexel--forward-choose (ports)
-  "Read one of PORTS, each a (PORT HOST LABEL), and return its (HOST . PORT)."
+  "Read one of PORTS, each a (PORT HOST LABEL), and return its (HOST PORT)."
   (let ((choices (mapcar
                   (pcase-lambda (`(,port ,host ,label))
                     (cons (concat (number-to-string port)
                                   (and label (concat " " label))
                                   (and (rexel--forward-find rexel--conn host port)
                                        " (forwarded)"))
-                          (cons host port)))
+                          (list host port)))
                   ports)))
     (or (cdr (assoc (completing-read "Forward port: " choices nil t) choices))
         (user-error "No port chosen"))))
 
-(defun rexel-port-forward (&optional port host)
-  "Forward PORT of the current block's machine to a port of this one.
-HOST is another host the block's server reaches PORT on.  Without PORT,
-forward the port the block's programs listen on; read one of them when
-there are several, and a port, a HOST:PORT or a URL when there is none.
-Interactively, a prefix argument reads one of those in any case.
+(defun rexel--forward-make (reverse host port &optional listen)
+  "Open and return the forward to PORT on HOST that listens on LISTEN.
+With REVERSE it is a reverse forward.  The arguments are those of
+`rexel-port-forward' and `rexel-port-forward-reverse'."
+  (rexel--forward-open (and (not (stringp port)) (or host "localhost"))
+                       (rexel--forward-socket port reverse)
+                       (rexel--forward-socket listen (not reverse))
+                       reverse))
 
-The forward listens on the same port of this machine, or on another one when
-that is taken.  Its URL is shown and put in the kill ring.
+(defun rexel-port-forward (&optional port host listen)
+  "Forward PORT of the current block's machine to a port of this one.
+HOST is another host the block's server reaches PORT on, and PORT can be
+the path of a Unix socket of the block's machine instead.  Without PORT,
+forward the port the block's programs listen on; read one of them when
+there are several, and a target when there is none.  Interactively, a
+prefix argument reads a target in any case: a port, a HOST:PORT, a URL
+or a socket's path, and before it and a colon, if you like, LISTEN.
+
+The forward listens on LISTEN, a port of this machine or the path of a
+socket that only you can connect to, and without LISTEN on port PORT.
+In place of a port that is taken, and for a socket without LISTEN, it
+listens on a free port.  Its URL, or its socket's path, is shown and put
+in the kill ring.
 It ends with `rexel-port-forward-close', with its block, and as
 `rexel-port-forward-when-port-closes' says when the block stops
 listening on the port."
@@ -1022,11 +1169,11 @@ listening on the port."
    (progn
      (rexel--forward-ensure-context)
      (and current-prefix-arg
-          (let ((target (rexel--forward-read-target)))
-            (list (cdr target) (car target))))))
+          (pcase-let ((`(,host ,port ,listen) (rexel--forward-read-target)))
+            (list port host listen)))))
   (rexel--forward-ensure-context)
   (if port
-      (rexel--forward-show (rexel--forward-open (or host "localhost") port))
+      (rexel--forward-show (rexel--forward-make nil host port listen))
     (rexel--ports-request
      (lambda (result)
        (rexel--ports-note result)
@@ -1040,12 +1187,12 @@ listening on the port."
               (when (buffer-live-p buf)
                 (with-current-buffer buf
                   (condition-case err
-                      (pcase-let ((`(,host . ,port)
-                                   (if ports
-                                       (rexel--forward-choose ports)
-                                     (rexel--forward-read-target))))
+                      (let ((target (if ports
+                                        (rexel--forward-choose ports)
+                                      (rexel--forward-read-target))))
                         (rexel--forward-ensure-context)
-                        (rexel--forward-show (rexel--forward-open host port)))
+                        (rexel--forward-show
+                         (apply #'rexel--forward-make nil target)))
                     (user-error
                      (message "%s" (error-message-string err))))))))))))))
 
@@ -1057,24 +1204,28 @@ listening on the port."
   (when (member rexel--session-id (rexel--conn-attaching rexel--conn))
     (user-error "The session is still being reattached")))
 
-(defun rexel-port-forward-reverse (port &optional host)
+(defun rexel-port-forward-reverse (port &optional host listen)
   "Forward PORT of this machine to a port of the current block's machine.
-HOST is another host this machine reaches PORT on.  Interactively, read
-a port, a HOST:PORT or a URL.
+HOST is another host this machine reaches PORT on, and PORT can be the
+path of a Unix socket of this machine instead.  Interactively, read a
+port, a HOST:PORT, a URL or a socket's path, and before it and a colon,
+if you like, LISTEN.
 
-The block's server listens on the same port of its machine, or on
-another one when that is taken, and Emacs connects each connection to
-PORT.  The server listens on 127.0.0.1, where every user and program of
-its machine reaches the port.  The port's URL there is shown and put in
-the kill ring.  The forward ends with `rexel-port-forward-close' and
-with its block."
+The block's server listens on LISTEN, a port of its machine or the path
+of a socket there that only the account it runs as can connect to, and
+without LISTEN on port PORT.  In place of a port that is taken, and for
+a socket without LISTEN, it listens on a port it picks.  Emacs connects
+each connection to PORT.  A port the server listens on is on 127.0.0.1,
+where every user and program of its machine reaches it.  The port's URL
+there, or the socket's path, is shown and put in the kill ring.  The
+forward ends with `rexel-port-forward-close' and with its block."
   (interactive
    (progn
      (rexel--forward-ensure-context)
-     (let ((target (rexel--forward-read-target t)))
-       (list (cdr target) (car target)))))
+     (pcase-let ((`(,host ,port ,listen) (rexel--forward-read-target t)))
+       (list port host listen))))
   (rexel--forward-ensure-context)
-  (let ((forward (rexel--forward-open (or host "localhost") port nil t)))
+  (let ((forward (rexel--forward-make t host port listen)))
     ;; A new one is shown once the server says where it listens.
     (when (rexel--forward-listen-port forward)
       (rexel--forward-show forward))))

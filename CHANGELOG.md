@@ -15,6 +15,10 @@ All notable changes to this project will be documented in this file.
   ssh and git there use its keys, which stay on this machine.  It
   replaces the agent another Rex client forwards to the session and ends
   with `rexel-port-forward-close`, a detach or its session.
+- `rexel-port-forward` and `rexel-port-forward-reverse` take the path of
+  a Unix socket for either end, and `LISTEN:TARGET`, as `ssh -L` spells
+  it, names the port or socket to listen on: `8080:/run/app.sock`,
+  `/tmp/docker.sock:/var/run/docker.sock`.
 
 ### Changed
 - Requires Rex 1.0.0 or later, for its API revision 31.
