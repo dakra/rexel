@@ -22,6 +22,7 @@ session at the same time.
 - Forward a port of the server's machine, such as a development server's,
   and open links to localhost through the forward; or forward a port of
   this machine to the server's.
+- Forward this machine's ssh agent to the terminals of a session.
 - =rex open= in a block opens a link in this machine's browser and a
   file in Emacs.
 - Directory tracking and command state from the processes Rex reports.
@@ -81,7 +82,7 @@ The rest of this document covers each part in detail.
 
 * Requirements
 
-- Rex 0.1.0-preview.25 or later, for macOS, Linux or FreeBSD.  On macOS it
+- Rex 1.0.0 or later, for macOS, Linux or FreeBSD.  On macOS it
   comes with the Rex app, which need not run; rexel looks for
   =rexel-program= on =exec-path=, then for the copy inside the app.  The app
   does not put =rex= on =PATH=; for use in a shell, symlink it:
@@ -541,6 +542,29 @@ seconds without progress.
 On this machine's server a block's ports are local already and nothing is
 forwarded.
 
+* Forwarding the ssh agent
+
+=M-x rexel-forward-ssh-agent= in a block of another machine's server
+lets ssh and git in every terminal of the block's session use the keys
+of this machine's ssh agent, as =ssh -A= does; the keys stay here.  It
+forwards the agent =SSH_AUTH_SOCK= names in Emacs, and with a prefix
+argument reads another socket, such as gpg-agent's.  Terminals that are
+open already use it too, without a new shell.
+
+A session has one forwarded agent at a time: the command replaces that
+of another Rex client, and another client's replaces this one.  The
+forward ends with =M-x rexel-port-forward-close=, a detach, its session
+and Emacs, and the terminals use the agent of the server's machine
+again; so do those of a tab moved to another session.  While the forward
+is up, whoever can act as the account the server runs as can use the
+agent, though not read its keys.
+
+A shell whose startup files set =SSH_AUTH_SOCK= does not reach the
+forwarded agent.  ssh in the session waits while Emacs is busy, and
+finds no agent while the connection to the server is down.  So it is
+after Emacs died with the forward open, until Rexel attaches to the
+session again or =rex forward close= closes the forward.
+
 * Opening links and files from a block
 
 =rex open URL= in a block asks the Rex client that owns the block to
@@ -684,8 +708,8 @@ in each new one.
 
 * Status
 
-Attaching, typing, resizing, uploads, downloads, port forwards,
-=rex open= and the basic layout commands work.
+Attaching, typing, resizing, uploads, downloads, port forwards, the ssh
+agent forward, =rex open= and the basic layout commands work.
 
 A dropped data connection resumes its stream, and a lost control
 connection is redialled with backoff while sessions are attached; typing

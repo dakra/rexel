@@ -35,7 +35,8 @@
 ;; `rexel-port-forward' forwards a port of the block's machine to this
 ;; one, and a link to localhost in a block buffer opens through such a
 ;; forward.  `rexel-port-forward-reverse' forwards a port of this machine
-;; to the block's.  That is in rexel-port-forward.el.
+;; to the block's, and `rexel-forward-ssh-agent' this machine's ssh agent
+;; to the terminals of a session.  That is in rexel-port-forward.el.
 ;;
 ;; `rex open' in a block opens a link in this machine's browser and
 ;; visits a file in Emacs, as `rexel-open-urls' allows.
@@ -234,7 +235,7 @@ A write gets this long plus the time its size takes; see
 (defconst rexel--version (package-get-version)
   "This package's version, sent in the hello.")
 
-(defconst rexel--api-revision 24
+(defconst rexel--api-revision 31
   "Control API revision this client speaks.")
 
 (cl-defstruct (rexel--conn (:constructor rexel--make-conn))
@@ -852,10 +853,10 @@ reading until `rexel-attach' reuses them."
                    (rexel--conn-name conn)))
         (rexel--reconnect conn))
     (rexel--forget-conn conn)
+    (rexel--forwards-close (rexel--session-forwards conn))
     (dolist (buf (buffer-list))
       (when (eq (buffer-local-value 'rexel--conn buf) conn)
         (rexel--end-stream buf "control connection closed")
-        (rexel--forwards-close (rexel--buffer-forwards buf))
         (with-current-buffer buf
           (setq rexel--conn nil)
           ;; A password typed now would go nowhere.
@@ -1597,7 +1598,7 @@ Without a focused terminal block, pop to VIEW's first terminal block."
                         (rexel--apply-view conn sid view)))))))
 
 (defun rexel--forget-session (conn sid)
-  "Drop session SID from CONN and kill its block buffers."
+  "Drop session SID from CONN, kill its block buffers and close its forwards."
   (when-let* ((timer (alist-get sid (rexel--conn-refresh-timers conn)
                                 nil nil #'equal)))
     (cancel-timer timer))
@@ -1608,14 +1609,16 @@ Without a focused terminal block, pop to VIEW's first terminal block."
         (rexel--conn-attaching conn) (delete sid (rexel--conn-attaching conn))
         (rexel--conn-held conn) (seq-remove (lambda (held) (equal sid (cdr held)))
                                             (rexel--conn-held conn)))
-  (mapc #'rexel--discard-buffer (rexel--session-buffers sid)))
+  (mapc #'rexel--discard-buffer (rexel--session-buffers sid))
+  (rexel--forwards-close (rexel--session-forwards conn sid)))
 
 (defun rexel--destroy-if-empty (conn sid)
   "Destroy session SID on CONN if it is attached and holds no block.
 A session with a block buffer on CONN holds one, and so does one with a
 block `rexel-undo-close' can reopen; the server's `session.list_blocks'
-also has the blocks outside of every tab.  A session with a request of
-`rexel--busy-request' unanswered stays."
+also has the blocks outside of every tab.  The forwards that are the
+session's own, as that of an ssh agent, are closed first.  A session
+with a request of `rexel--busy-request' unanswered stays."
   (cl-flet ((unused-p ()
               (and (assoc sid (rexel--conn-sessions conn))
                    (not (member sid (rexel--conn-attaching conn)))
@@ -1628,10 +1631,12 @@ also has the blocks outside of every tab.  A session with a request of
       (rexel--session-request
        conn sid "session.list_blocks"
        (lambda (result)
-         (when (and (seq-empty-p (alist-get 'blocks result))
-                    (unused-p)
+         (when (and (unused-p)
                     (not (member sid (rexel--conn-busy conn))))
-           (rexel--session-request conn sid "session.destroy" #'ignore)))))))
+           ;; The `block_closed' event of a tunnel asks again.
+           (rexel--forwards-close (rexel--session-forwards conn sid))
+           (when (seq-empty-p (alist-get 'blocks result))
+             (rexel--session-request conn sid "session.destroy" #'ignore))))))))
 
 (defun rexel--session-buffers (sid)
   "Return the block buffers of session SID on any connection, streaming or not."
@@ -2071,11 +2076,12 @@ Return nil while the wrapper itself is in the foreground; before it execs
   "Return the HELLO message opening a data connection with TICKET."
   (concat "\x01" (base64-decode-string ticket t)))
 
-(defun rexel--open-data-ws (protocol hello on-message on-close)
-  "Open a data connection speaking PROTOCOL for this block and send HELLO.
+(defun rexel--open-data-ws (protocol hello on-message on-close &optional conn)
+  "Open a data connection speaking PROTOCOL and send HELLO.
+It goes to the server of CONN, by default that of this block.
 ON-MESSAGE and ON-CLOSE are `websocket-open' callbacks.  Return the
 WebSocket."
-  (rexel--ws-open (rexel--conn-endpoint rexel--conn) "/api/data" protocol
+  (rexel--ws-open (rexel--conn-endpoint (or conn rexel--conn)) "/api/data" protocol
                   (lambda (ws)
                     (websocket-send ws (make-websocket-frame
                                         :opcode 'binary :payload hello :completep t)))
@@ -3719,6 +3725,8 @@ Each key is also bound with Control.")
     ["Forward Port..." rexel-port-forward
      :help "Forward a port of the block's machine to this one"]
     ["Forward Port of This Machine..." rexel-port-forward-reverse]
+    ["Forward ssh Agent" rexel-forward-ssh-agent
+     :help "Let ssh in the session's terminals use this machine's agent"]
     ["Close Forward..." rexel-port-forward-close :active rexel--forwards]
     "--"
     ["Customize" (customize-group 'rexel)]))

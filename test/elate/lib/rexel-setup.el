@@ -581,6 +581,7 @@ The window shows its own buffer again afterwards."
   (rexel-elate-relay-stop 'unix)
   (when rexel-elate-port
     (rexel-elate-relay-stop 'tcp))
+  (rexel-elate-agent-stop)
   (ignore-errors (delete-directory rexel-elate-files-dir t))
   t)
 
@@ -1158,6 +1159,93 @@ Another client makes it and disconnects."
               (when-let* ((file (buffer-file-name buffer)))
                 (equal name (file-name-nondirectory file))))
             (buffer-list)))
+
+;;; The ssh agent
+
+(defvar rexel-elate--agent nil
+  "The (PID . DIRECTORY) of the ssh agent `rexel-elate-agent-start' started.")
+
+(defun rexel-elate-agent-start ()
+  "Start an ssh agent that holds one new key, and return its socket.
+The key's comment is rexel-elate-key, and its public half is the file
+key.pub beside the socket."
+  (let* ((dir (make-temp-file "/tmp/rexel-elate-agent" t))
+         (socket (expand-file-name "agent" dir))
+         (key (expand-file-name "key" dir))
+         (process-environment (cons (concat "SSH_AUTH_SOCK=" socket)
+                                    process-environment)))
+    (unless (zerop (call-process "ssh-keygen" nil nil nil "-q" "-t" "ed25519"
+                                 "-N" "" "-C" "rexel-elate-key" "-f" key))
+      (error "Cannot make a key"))
+    (with-temp-buffer
+      (call-process "ssh-agent" nil t nil "-a" socket)
+      (goto-char (point-min))
+      (re-search-forward "SSH_AGENT_PID=\\([0-9]+\\)")
+      (setq rexel-elate--agent (cons (string-to-number (match-string 1)) dir)))
+    (unless (zerop (call-process "ssh-add" nil nil nil key))
+      (error "Cannot add the key"))
+    socket))
+
+(defun rexel-elate-agent-stop ()
+  "Stop the ssh agent of `rexel-elate-agent-start' and delete its key."
+  (pcase rexel-elate--agent
+    (`(,pid . ,dir)
+     (ignore-errors (signal-process pid 'TERM))
+     (ignore-errors (delete-directory dir t))
+     (setq rexel-elate--agent nil))))
+
+(defun rexel-elate-agent-tunnel ()
+  "Return the owner of the block's session's agent tunnel of rexel, or nil."
+  (cdr (assoc "rexel -R ssh-agent" (rexel-elate-tunnels))))
+
+(defun rexel-elate-agent-left-p (sid)
+  "Return non-nil when session SID holds an agent tunnel of rexel.
+The server is asked on a connection of its own, which closes no tunnel
+as attaching the session in rexel would."
+  (rexel-elate--control
+   (lambda (conn)
+     (rexel-elate-call "session.attach" `((session_id . ,sid)) conn)
+     (and (seq-some (lambda (block)
+                      (equal (alist-get 'label block) "rexel -R ssh-agent"))
+                    (alist-get 'blocks
+                               (rexel-elate-call "session.list_blocks"
+                                                 `((session_id . ,sid)) conn)))
+          t))))
+
+(defun rexel-elate-agent-forward ()
+  "Return the ssh agent forward once the server serves it, or nil."
+  (seq-find (lambda (forward)
+              (and (rexel--forward-agent forward) (rexel--forward-block forward)))
+            rexel--forwards))
+
+(defun rexel-elate-agent-keys (tag)
+  "Type a command that prints TAG, =, and how many of the agent's keys are ours.
+That is 1 while the block's ssh reaches the agent of `rexel-elate-agent-start'."
+  (rexel-elate-send (format "echo %s=$(ssh-add -l 2>&1 | grep -c rexel-elate-key)\n"
+                            tag)))
+
+(defun rexel-elate-agent-replace ()
+  "Have another client replace the session's agent tunnel with its own, and leave.
+Its tunnel then has no owner, and no agent answers the terminals."
+  (let ((sid (buffer-local-value 'rexel--session-id (rexel-elate-block))))
+    (rexel-elate--control
+     (lambda (conn)
+       (rexel-elate-call "session.attach" `((session_id . ,sid)) conn)
+       (seq-doseq (block (alist-get 'blocks
+                                    (rexel-elate-call "session.list_blocks"
+                                                      `((session_id . ,sid)) conn)))
+         (when (equal (alist-get 'label block) "rexel -R ssh-agent")
+           (rexel-elate-call "block.close"
+                             `((session_id . ,sid)
+                               (block_id . ,(alist-get 'block_id block)))
+                             conn)))
+       (rexel-elate-call "session.new_block"
+                         `((session_id . ,sid)
+                           (flavor . "com.superlogical.tunnel.listen")
+                           (options . ((ssh_agent . t)
+                                       (client_target . "/nonexistent/agent")))
+                           (label . "another client's agent"))
+                         conn)))))
 
 (provide 'rexel-setup)
 ;;; rexel-setup.el ends here

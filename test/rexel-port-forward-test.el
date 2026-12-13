@@ -719,16 +719,17 @@ The old block closes first, which frees a reverse forward's port."
 
 ;;; Reverse forwards
 
-(defun rexel-test--target ()
+(defun rexel-test--target (&optional socket)
   "Return a process listening on a free port of this machine.
-The connections it accepts collect under its `:accepted', newest first.
-What one receives collects under that one's `:got', and its `:closed' is
-set at its end."
+With SOCKET, it listens on that Unix socket, whose path is under its
+`:socket'.  The connections it accepts collect under its `:accepted',
+newest first.  What one receives collects under that one's `:got', and
+its `:closed' is set at its end."
   (let (server)
     (setq server
-          (make-network-process
-           :name "rexel-test-target" :server t :host "127.0.0.1" :service t
-           :family 'ipv4 :coding 'binary :noquery t
+          (apply
+           #'make-network-process
+           :name "rexel-test-target" :server t :coding 'binary :noquery t
            :filter (lambda (process string)
                      (process-put process :got
                                   (concat (process-get process :got) string)))
@@ -736,7 +737,10 @@ set at its end."
                        (if (process-live-p process)
                            (process-put server :accepted
                                         (cons process (process-get server :accepted)))
-                         (process-put process :closed t)))))))
+                         (process-put process :closed t)))
+           (if socket
+               (list :family 'local :service socket :plist (list :socket socket))
+             (list :host "127.0.0.1" :service t :family 'ipv4))))))
 
 (defun rexel-test--target-delete (target)
   "Delete TARGET, a process of `rexel-test--target', and its connections."
@@ -1411,6 +1415,367 @@ known yet."
             (rexel--conn-host rexel--conn) nil)
       (should-error (rexel-port-forward-reverse 3001) :type 'user-error)
       (should (= 1 (length rexel--forwards))))))
+
+;;; The ssh agent
+
+(defun rexel-test--agent ()
+  "Return a process of `rexel-test--target' on a socket, as an ssh agent is."
+  (rexel-test--target
+   (expand-file-name "agent" (make-temp-file "rexel-test-" t))))
+
+(defun rexel-test--agent-delete (agent)
+  "Delete AGENT, a process of `rexel-test--agent', with its socket."
+  (rexel-test--target-delete agent)
+  (delete-directory (file-name-directory (process-get agent :socket)) t))
+
+(defmacro rexel-test--with-agent (sent socket messages &rest body)
+  "Run BODY as `rexel-test--with-forwards', as the client \"client:me\".
+SOCKET is the socket of an agent that listens meanwhile, SENT has the
+requests and MESSAGES what `message' said, newest first."
+  (declare (indent 3))
+  `(rexel-test--with-forwards ,sent buf
+     (ignore buf)
+     (let* ((agent (rexel-test--agent))
+            (,socket (process-get agent :socket))
+            (,messages nil)
+            (kill-ring nil))
+       (setf (rexel--conn-client-id rexel--conn) "client:me")
+       (unwind-protect
+           (cl-letf (((symbol-function 'message)
+                      (lambda (format &rest args)
+                        (push (apply #'format format args) ,messages))))
+             ,@body)
+         (rexel-test--agent-delete agent)))))
+
+(ert-deftest rexel-test-agent-forward-makes-a-tunnel ()
+  "The command asks for the session's agent tunnel and says when it serves."
+  (rexel-test--with-agent sent socket messages
+    (let ((process-environment (cons (concat "SSH_AUTH_SOCK=" socket)
+                                     process-environment)))
+      (rexel-forward-ssh-agent))
+    (should (= 1 (length sent)))
+    (should (equal `((session_id . "k")
+                     (flavor . "com.superlogical.tunnel.listen")
+                     (options . ((ssh_agent . t) (client_target . "ssh-agent")))
+                     (label . "rexel -R ssh-agent"))
+                   (alist-get 'payload (car sent))))
+    (should-not messages)
+    (rexel-test--tunnel rexel--conn sent)
+    (let ((forward (car rexel--forwards)))
+      (should (equal "block:tunnel" (rexel--forward-block forward)))
+      (should (equal socket (rexel--forward-agent forward)))
+      ;; It is the session's, and no buffer's to take along or to close.
+      (should-not (rexel--forward-buffer forward))
+      (should-not (rexel--buffer-forwards buf)))
+    (should (equal '("rexel: this machine's ssh agent serves the session work on studio")
+                   messages))
+    (should-not kill-ring)
+    (should (= 1 (length sent)))
+    ;; Asked for again, it is only shown.
+    (rexel-forward-ssh-agent socket)
+    (should (= 1 (length sent)))
+    (should (= 2 (length messages)))
+    (should (= 1 (length rexel--forwards)))))
+
+(ert-deftest rexel-test-agent-forward-asked-twice-is-made-once ()
+  "The command leaves a forward of the same socket that is still being made."
+  (rexel-test--with-agent sent socket messages
+    (rexel-forward-ssh-agent socket)
+    (rexel-forward-ssh-agent socket)
+    (should (= 1 (length sent)))
+    (should (= 1 (length rexel--forwards)))
+    (should-not messages)))
+
+(ert-deftest rexel-test-agent-forward-command-refusals ()
+  "Without an agent's socket, and on this machine's server, nothing is forwarded."
+  (rexel-test--with-agent sent socket _messages
+    (dolist (value '(nil "" "/nonexistent/agent"))
+      (let ((process-environment
+             (cons (if value (concat "SSH_AUTH_SOCK=" value) "SSH_AUTH_SOCK")
+                   process-environment)))
+        (should-error (rexel-forward-ssh-agent) :type 'user-error)))
+    (setf (rexel--conn-host rexel--conn) nil)
+    (should-error (rexel-forward-ssh-agent socket) :type 'user-error)
+    (should-not sent)
+    (should-not rexel--forwards)))
+
+(ert-deftest rexel-test-agent-forward-takes-another-socket ()
+  "Given another socket, the command closes its forward and makes a new one."
+  (rexel-test--with-agent sent socket _messages
+    (rexel-forward-ssh-agent socket)
+    (rexel-test--tunnel rexel--conn sent)
+    (let ((other (make-temp-file "rexel-test-agent")))
+      (unwind-protect
+          (progn
+            (rexel-forward-ssh-agent other)
+            (should (equal "block:tunnel" (rexel-test--closed-block sent)))
+            ;; The new one does not wait for that answer, which a drop
+            ;; would keep from coming.
+            (should (= 2 (rexel-test--count "session.new_block" sent)))
+            (should (equal (list other)
+                           (mapcar #'rexel--forward-agent rexel--forwards))))
+        (delete-file other)))))
+
+(defmacro rexel-test--agent-conflict (conn sent &rest infos)
+  "Refuse the newest `session.new_block' in SENT on CONN with a conflict.
+Then list a dial tunnel and a listen tunnel per element of INFOS, the
+answer to its `info', as the session's blocks.  The listen tunnels are
+\"block:l0\", \"block:l1\" and so on."
+  `(let ((infos (list ,@infos))
+         (count -1))
+     (rexel-test--respond ,conn (rexel-test--find "session.new_block" ,sent) nil
+                          '((code . "conflict") (message . "in use")))
+     (rexel-test--respond
+      ,conn (rexel-test--find "session.list_blocks" ,sent)
+      `((blocks . ,(vconcat
+                    '(((block_id . "block:dial")
+                       (flavor . "com.superlogical.tunnel.dial")))
+                    (mapcar (lambda (_)
+                              `((block_id . ,(format "block:l%d" (cl-incf count)))
+                                (flavor . "com.superlogical.tunnel.listen")))
+                            infos)))))
+     (dolist (request (seq-filter
+                       (lambda (object)
+                         (equal "com.superlogical.tunnel.info"
+                                (alist-get 'method object)))
+                       ,sent))
+       (let ((bid (alist-get 'block_id (alist-get 'payload request))))
+         (should (string-match "\\`block:l\\([0-9]+\\)\\'" bid))
+         (rexel-test--respond ,conn request
+                              (nth (string-to-number (match-string 1 bid)) infos))))))
+
+(ert-deftest rexel-test-agent-forward-replaces-the-sessions ()
+  "The agent tunnel a session has is closed, and the forward's made after it."
+  (rexel-test--with-agent sent socket messages
+    (let ((conn rexel--conn))
+      (rexel-forward-ssh-agent socket)
+      (rexel-test--agent-conflict conn sent
+                                  '((flavor . "listen") (address . "127.0.0.1:8080"))
+                                  '((flavor . "listen") (ssh_agent . t)
+                                    (address . "/run/rex/agent/f-1")))
+      (should (equal "block:l1" (rexel-test--closed-block sent)))
+      (should (= 1 (rexel-test--count "block.close" sent)))
+      (should (= 1 (rexel-test--count "session.new_block" sent)))
+      (rexel-test--respond conn (rexel-test--find "block.close" sent)
+                           '((revision . 3)))
+      (should (= 2 (rexel-test--count "session.new_block" sent)))
+      (should-not messages)
+      ;; Refused once more, it gives up.
+      (rexel-test--respond conn (rexel-test--find "session.new_block" sent) nil
+                           '((code . "conflict") (message . "in use")))
+      (should (equal '("rexel: cannot open the ssh agent forward to the session work on studio: in use (conflict)")
+                     messages))
+      (should-not rexel--forwards)
+      (should (= 1 (rexel-test--count "session.list_blocks" sent))))))
+
+(ert-deftest rexel-test-agent-forward-without-a-tunnel-to-replace-asks-again ()
+  "After a conflict with a tunnel that is gone by now, the block is asked for again."
+  (rexel-test--with-agent sent socket messages
+    (rexel-forward-ssh-agent socket)
+    (rexel-test--agent-conflict rexel--conn sent)
+    (should-not (rexel-test--find "block.close" sent))
+    (should (= 2 (rexel-test--count "session.new_block" sent)))
+    (rexel-test--tunnel rexel--conn sent)
+    (should (equal "block:tunnel" (rexel--forward-block (car rexel--forwards))))
+    (should (= 1 (length messages))))
+  (rexel-test--with-agent sent socket messages
+    (rexel-forward-ssh-agent socket)
+    (rexel-test--agent-conflict rexel--conn sent
+                                '((flavor . "listen") (address . "127.0.0.1:8080")))
+    (should-not (rexel-test--find "block.close" sent))
+    (should (= 2 (rexel-test--count "session.new_block" sent)))
+    (should-not messages)))
+
+(ert-deftest rexel-test-agent-forward-closed-while-replacing-replaces-nothing ()
+  "A forward closed before the session's tunnel is found leaves that one."
+  (rexel-test--with-agent sent socket _messages
+    (rexel-forward-ssh-agent socket)
+    (let ((forward (car rexel--forwards)))
+      (rexel-test--respond rexel--conn (car sent) nil
+                           '((code . "conflict") (message . "in use")))
+      (rexel--forward-close forward)
+      (rexel-test--respond
+       rexel--conn (rexel-test--find "session.list_blocks" sent)
+       '((blocks . [((block_id . "block:l0")
+                     (flavor . "com.superlogical.tunnel.listen"))])))
+      (rexel-test--respond
+       rexel--conn (rexel-test--find "com.superlogical.tunnel.info" sent)
+       '((ssh_agent . t)))
+      (should-not (rexel-test--find "block.close" sent))
+      (should (= 1 (rexel-test--count "session.new_block" sent))))))
+
+(ert-deftest rexel-test-agent-relay-carries-a-connection-both-ways ()
+  "A connection to a terminal's agent socket is relayed to the agent's."
+  (rexel-test--with-agent sent socket _messages
+    (let ((conn rexel--conn)
+          forward accepted)
+      (rexel-forward-ssh-agent socket)
+      (rexel-test--tunnel conn sent)
+      (setq forward (car rexel--forwards))
+      ;; The stream is opened from whatever buffer is current.
+      (with-temp-buffer
+        (rexel-test--requested conn "conn:7")
+        (should (equal '((session_id . "k") (block_id . "block:tunnel")
+                         (data_ref_id . "conn:7")
+                         (subprotocol . "rex.data.bytes.v1"))
+                       (alist-get 'payload (car sent))))
+        (let* ((open (rexel-test--relay-welcome conn sent))
+               (ws (car open)))
+          (rexel-test--relay-message open "ask")
+          (rexel-test--until (lambda () (process-get agent :accepted)))
+          (setq accepted (car (process-get agent :accepted)))
+          (rexel-test--until (lambda () (equal "ask" (process-get accepted :got))))
+          (process-send-string accepted "keys")
+          (rexel-test--until
+           (lambda () (equal '((binary "keys")) (cdr (rexel-test--sent-on ws)))))
+          (rexel-test--relay-message open "")
+          (rexel-test--until (lambda () (process-get accepted :closed)))
+          (rexel-test--until
+           (lambda ()
+             (equal '((binary "keys") (binary "") (close "\x03\xe8"))
+                    (cdr (rexel-test--sent-on ws)))))
+          (funcall (nth 3 open) ws)
+          (should-not (rexel--forward-relays forward)))))))
+
+(ert-deftest rexel-test-agent-relay-to-a-dead-agent-ends-the-stream ()
+  "A connection for an agent that is gone has its stream opened and ended."
+  (rexel-test--with-agent sent socket _messages
+    (let ((conn rexel--conn))
+      (rexel-forward-ssh-agent socket)
+      (rexel-test--tunnel conn sent)
+      (rexel-test--target-delete agent)
+      (delete-file socket)
+      (rexel-test--requested conn "conn:8")
+      (let* ((open (rexel-test--relay-welcome conn sent))
+             (ws (car open)))
+        (rexel-test--until
+         (lambda ()
+           (equal '((binary "") (close "\x03\xe8"))
+                  (cdr (rexel-test--sent-on ws)))))
+        ;; The connection that failed is no process any more.
+        (funcall (nth 3 open) ws)
+        (should-not (seq-some (lambda (process)
+                                (string-prefix-p "rexel ssh agent forward"
+                                                 (process-name process)))
+                              (process-list)))))))
+
+(ert-deftest rexel-test-agent-forward-after-a-redial ()
+  "The agent tunnel is taken back, and made again only where the session has none."
+  (rexel-test--with-agent sent socket messages
+    (let ((conn rexel--conn)
+          forward)
+      (rexel-forward-ssh-agent socket)
+      (rexel-test--tunnel conn sent)
+      (setq forward (car rexel--forwards)
+            sent nil messages nil)
+      (rexel--forwards-resume conn "k")
+      (rexel-test--respond conn (rexel-test--find "session.own_block" sent)
+                           '((blocks . [])))
+      (should (equal '("session.own_block") (mapcar (lambda (object)
+                                                      (alist-get 'method object))
+                                                    sent)))
+      (should-not messages)
+      ;; Gone, it is made again.
+      (rexel--forwards-resume conn "k")
+      (rexel-test--respond conn (rexel-test--find "session.own_block" sent) nil
+                           '((code . "not_found") (message . "no such block")))
+      (should (equal "block:tunnel" (rexel-test--closed-block sent)))
+      (rexel-test--tunnel conn sent "block:again")
+      (should (equal "block:again" (rexel--forward-block forward)))
+      (should-not messages)
+      ;; Another client's, made meanwhile, stays.
+      (setq sent nil)
+      (rexel--forwards-resume conn "k")
+      (rexel-test--respond conn (rexel-test--find "session.own_block" sent) nil
+                           '((code . "not_found") (message . "no such block")))
+      (rexel-test--respond conn (rexel-test--find "session.new_block" sent) nil
+                           '((code . "conflict") (message . "in use")))
+      (should-not (rexel-test--find "session.list_blocks" sent))
+      (should-not rexel--forwards)
+      (should (= 1 (length messages))))))
+
+(ert-deftest rexel-test-agent-forward-ends-with-its-session ()
+  "A session without a block buffer has its agent tunnel closed, then is destroyed."
+  (rexel-test--with-agent sent socket _messages
+    (let ((conn rexel--conn)
+          (rexel-destroy-empty-sessions t))
+      (rexel-forward-ssh-agent socket)
+      (rexel-test--tunnel conn sent)
+      ;; With a block buffer the session is in use.
+      (rexel--destroy-if-empty conn "k")
+      (should-not (rexel-test--find "session.list_blocks" sent))
+      (should (= 1 (length rexel--forwards)))
+      (remhash "block:00000k" (rexel--conn-blocks conn))
+      (with-current-buffer buf (setq rexel--session-id nil))
+      ;; Without one the tunnel is closed, and the session goes after it.
+      (rexel--destroy-if-empty conn "k")
+      (rexel-test--respond conn (car sent)
+                           '((blocks . [((block_id . "block:tunnel"))])))
+      (should (equal "block:tunnel" (rexel-test--closed-block sent)))
+      (should-not rexel--forwards)
+      (should-not (rexel-test--find "session.destroy" sent))
+      (rexel--on-event conn (rexel-test--block-closed "k" "block:tunnel"))
+      (rexel-test--respond conn (car sent) '((blocks . [])))
+      (should (rexel-test--find "session.destroy" sent)))))
+
+(ert-deftest rexel-test-agent-forward-being-made-ends-with-its-session ()
+  "A tunnel the server lists before its making is answered is closed once it is."
+  (rexel-test--with-agent sent socket _messages
+    (let ((conn rexel--conn)
+          (rexel-destroy-empty-sessions t))
+      (rexel-forward-ssh-agent socket)
+      (remhash "block:00000k" (rexel--conn-blocks conn))
+      (with-current-buffer buf (setq rexel--session-id nil))
+      (rexel--destroy-if-empty conn "k")
+      (rexel-test--respond conn (rexel-test--find "session.list_blocks" sent)
+                           '((blocks . [((block_id . "block:tunnel"))])))
+      (should-not rexel--forwards)
+      (should-not (rexel-test--find "block.close" sent))
+      (should-not (rexel-test--find "session.destroy" sent))
+      (rexel-test--tunnel conn sent)
+      (should (equal "block:tunnel" (rexel-test--closed-block sent))))))
+
+(ert-deftest rexel-test-agent-forward-interrupted-by-a-redial-replaces ()
+  "A forward whose making a drop interrupted still replaces the session's tunnel."
+  (rexel-test--with-agent sent socket _messages
+    (let ((conn rexel--conn))
+      (rexel-forward-ssh-agent socket)
+      (clrhash (rexel--conn-pending conn))
+      (setq sent nil)
+      (rexel--forwards-resume conn "k")
+      (should (= 1 (rexel-test--count "session.new_block" sent)))
+      (rexel-test--agent-conflict conn sent
+                                  '((flavor . "listen") (ssh_agent . t)))
+      (should (equal "block:l0" (rexel-test--closed-block sent))))))
+
+(ert-deftest rexel-test-agent-forward-ends-with-a-forgotten-session ()
+  "A session destroyed elsewhere, and a connection given up, end the forward."
+  (rexel-test--with-agent sent socket _messages
+    (rexel-forward-ssh-agent socket)
+    (rexel-test--tunnel rexel--conn sent)
+    (rexel--on-event rexel--conn '((type . "session_destroyed")
+                                   (payload . ((session_id . "k")))))
+    (should-not rexel--forwards))
+  (rexel-test--with-agent sent socket _messages
+    (let ((conn rexel--conn)
+          (rexel--conns nil))
+      (rexel-forward-ssh-agent socket)
+      (rexel-test--tunnel conn sent)
+      (setf (rexel--conn-sessions conn) nil)
+      (rexel--on-control-close conn)
+      (should-not rexel--forwards))))
+
+(ert-deftest rexel-test-agent-forward-is-closed-as-the-others ()
+  "`rexel-port-forward-close' closes the agent forward."
+  (rexel-test--with-agent sent socket messages
+    (rexel-forward-ssh-agent socket)
+    (rexel-test--tunnel rexel--conn sent)
+    (setq messages nil)
+    (call-interactively #'rexel-port-forward-close)
+    (should (equal '("rexel: closed the ssh agent forward to the session work on studio")
+                   messages))
+    (should (equal "block:tunnel" (rexel-test--closed-block sent)))
+    (should-not rexel--forwards)))
 
 (provide 'rexel-port-forward-test)
 ;;; rexel-port-forward-test.el ends here

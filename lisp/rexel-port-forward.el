@@ -38,12 +38,14 @@
 (declare-function rexel--conn-host "rexel" (cl-x) t)
 (declare-function rexel--conn-attaching "rexel" (cl-x) t)
 (declare-function rexel--conn-client-id "rexel" (cl-x) t)
+(declare-function rexel--conn-sessions "rexel" (cl-x) t)
 (declare-function rexel--conn-name "rexel" (conn))
 (declare-function rexel--ready-p "rexel" (conn))
 (declare-function rexel--request "rexel" (conn method payload &optional callback))
 (declare-function rexel--error-string "rexel" (err))
 (declare-function rexel--watched-write "rexel" (process on-stall write &optional size))
-(declare-function rexel--open-data-ws "rexel" (protocol hello on-message on-close))
+(declare-function rexel--open-data-ws "rexel"
+                  (protocol hello on-message on-close &optional conn))
 (declare-function rexel--hello "rexel" (ticket))
 (declare-function rexel--handshake "rexel" (bytes))
 (declare-function rexel--prompt-later "rexel" (function))
@@ -95,9 +97,12 @@ forward closed meanwhile has closed the block it gets, and TAKING
 non-nil while BLOCK is taken back after a redial.  LISTENER is the
 process listening on LISTEN-PORT and RELAYS are the connections it
 accepted.  A reverse forward has no LISTENER: BLOCK listens on
-LISTEN-PORT, nil until the server said that it does."
+LISTEN-PORT, nil until the server said that it does.
+With AGENT, the socket of an ssh agent on this machine, it is a reverse
+forward of that agent to the terminals of SESSION: it has no BUFFER,
+HOST or PORT, and its LISTEN-PORT is t once BLOCK listens."
   buffer conn session reverse host port listener listen-port block making then
-  taking relays)
+  taking relays agent)
 
 (cl-defstruct (rexel--relay (:constructor rexel--make-relay) (:copier nil))
   "One connection to the port of FORWARD, relayed over a data stream.
@@ -164,9 +169,17 @@ With REVERSE it is the reverse forward to there."
 
 (defun rexel--forward-remote (forward)
   "Return the end of FORWARD on its server's machine, as \"port N on NAME\".
-It is the target, or the port a reverse forward listens on."
+It is the target, the port a reverse forward listens on, or the session
+of an ssh agent forward."
   (format "%s on %s"
-          (cond ((not (rexel--forward-reverse forward))
+          (cond ((rexel--forward-agent forward)
+                 (let ((sid (rexel--forward-session forward)))
+                   (format "the session %s"
+                           (or (alist-get sid (rexel--conn-sessions
+                                               (rexel--forward-conn forward))
+                                          nil nil #'equal)
+                               sid))))
+                ((not (rexel--forward-reverse forward))
                  (rexel--forward-target forward))
                 ((rexel--forward-listen-port forward)
                  (format "port %d" (rexel--forward-listen-port forward)))
@@ -175,26 +188,33 @@ It is the target, or the port a reverse forward listens on."
 
 (defun rexel--forward-name (forward)
   "Return what a message calls FORWARD, as \"forward to port N on NAME\"."
-  (format (if (rexel--forward-reverse forward)
-              "reverse forward from %s"
-            "forward to %s")
+  (format (cond ((rexel--forward-agent forward) "ssh agent forward to %s")
+                ((rexel--forward-reverse forward) "reverse forward from %s")
+                (t "forward to %s"))
           (rexel--forward-remote forward)))
 
 (defun rexel--forward-describe (forward)
   "Return a line saying what FORWARD forwards."
-  (if (rexel--forward-reverse forward)
-      (format "%s forwards to %s%s" (rexel--forward-remote forward)
-              (rexel--forward-target forward)
-              (if (equal (rexel--forward-host forward) "localhost") " here" ""))
+  (cond
+   ((rexel--forward-agent forward)
+    (format "this machine's ssh agent serves %s" (rexel--forward-remote forward)))
+   ((rexel--forward-reverse forward)
+    (format "%s forwards to %s%s" (rexel--forward-remote forward)
+            (rexel--forward-target forward)
+            (if (equal (rexel--forward-host forward) "localhost") " here" "")))
+   (t
     (format "%s forwards to %s"
-            (rexel--forward-url forward) (rexel--forward-remote forward))))
+            (rexel--forward-url forward) (rexel--forward-remote forward)))))
 
 (defun rexel--forward-label (forward port)
   "Return the label of the tunnel block of FORWARD, which listens on PORT.
-It reads as the argument of ssh's -L, and after -R for a reverse forward.
+It reads as the argument of ssh's -L, and after -R for a reverse forward;
+that of an ssh agent forward names no port.
 `rexel--forward-close-leftovers' knows a block of rexel by its start."
-  (format "rexel %s%d:%s:%d" (if (rexel--forward-reverse forward) "-R " "")
-          port (rexel--forward-host forward) (rexel--forward-port forward)))
+  (if (rexel--forward-agent forward)
+      "rexel -R ssh-agent"
+    (format "rexel %s%d:%s:%d" (if (rexel--forward-reverse forward) "-R " "")
+            port (rexel--forward-host forward) (rexel--forward-port forward))))
 
 (defun rexel--forward-port-free-p (port)
   "Return non-nil if nothing accepts connections on PORT of this machine."
@@ -252,19 +272,21 @@ is returned as it is."
         (rexel--forward-make-block forward)
         forward)))
 
-(defun rexel--forward-make-block (forward &optional any-port)
+(defun rexel--forward-make-block (forward &optional again)
   "Have the server make the tunnel block of FORWARD.
 The connections accepted meanwhile are relayed once it exists.  The
 block of a reverse forward listens on 127.0.0.1, on the port the forward
-had or else its target's number, and on one the server picks when that
-is taken or with ANY-PORT."
+had or else its target's number.  After a first `conflict' on a port or
+of an ssh agent forward the block is asked for once more, with AGAIN,
+which leaves the port to the server; any other error closes FORWARD."
   (let* ((conn (rexel--forward-conn forward))
          (sid (rexel--forward-session forward))
          (reverse (rexel--forward-reverse forward))
+         (agent (rexel--forward-agent forward))
          (host (rexel--forward-host forward))
          (port (rexel--forward-port forward))
          (listen (cond ((not reverse) (rexel--forward-listen-port forward))
-                       (any-port 0)
+                       (again 0)
                        (t (or (rexel--forward-listen-port forward) port))))
          (mark (list nil)))
     (setf (rexel--forward-block forward) nil
@@ -274,11 +296,12 @@ is taken or with ANY-PORT."
      conn "session.new_block"
      `((session_id . ,sid)
        (flavor . ,(concat rexel--tunnel-creator (if reverse ".listen" ".dial")))
-       (options . ,(if reverse
-                       `((port . ,listen)
-                         (client_target . ,(format "%s:%d" host port)))
-                     `((host . ,host) (port . ,port)
-                       (client_address . ,(format "127.0.0.1:%d" listen)))))
+       (options . ,(cond
+                    (agent '((ssh_agent . t) (client_target . "ssh-agent")))
+                    (reverse `((port . ,listen)
+                               (client_target . ,(format "%s:%d" host port))))
+                    (t `((host . ,host) (port . ,port)
+                         (client_address . ,(format "127.0.0.1:%d" listen))))))
        (label . ,(rexel--forward-label forward listen)))
      (lambda (result err)
        (let ((bid (alist-get 'block_id result))
@@ -292,8 +315,11 @@ is taken or with ANY-PORT."
                             (cl-shiftf (rexel--forward-then forward) nil))))
              (cond (bid (rexel--forward-close-block conn sid bid then))
                    (then (funcall then)))))
+          ;; A session has one agent tunnel at a time.
+          ((and agent (not again) (equal (alist-get 'code err) "conflict"))
+           (rexel--forward-replace-agent forward))
           ;; The port is taken on the server's machine.
-          ((and reverse (not any-port) (equal (alist-get 'code err) "conflict"))
+          ((and reverse (not again) (equal (alist-get 'code err) "conflict"))
            (rexel--forward-make-block forward t))
           (err
            (message "rexel: cannot open the %s: %s"
@@ -302,10 +328,39 @@ is taken or with ANY-PORT."
           (t
            (setf (rexel--forward-block forward) bid)
            (rexel--forward-start-relays forward)
-           (when reverse
-             (if any-port
-                 (rexel--forward-ask-port forward)
-               (rexel--forward-listens forward listen))))))))))
+           (cond (agent (rexel--forward-listens forward t))
+                 ((not reverse))
+                 (again (rexel--forward-ask-port forward))
+                 (t (rexel--forward-listens forward listen))))))))))
+
+(defun rexel--forward-replace-agent (forward)
+  "Close the ssh agent tunnel in the session of FORWARD, then make its block.
+The tunnel is another client's, or one this client left behind, which
+may have been closed by now."
+  (let* ((conn (rexel--forward-conn forward))
+         (sid (rexel--forward-session forward))
+         (pending 1))
+    (cl-flet ((done ()
+                (when (and (zerop (cl-decf pending))
+                           (memq forward rexel--forwards))
+                  (rexel--forward-make-block forward t))))
+      (rexel--request
+       conn "session.list_blocks" `((session_id . ,sid))
+       (lambda (result _err)
+         (seq-doseq (block (alist-get 'blocks result))
+           (when (equal (alist-get 'flavor block)
+                        (concat rexel--tunnel-creator ".listen"))
+             (let ((bid (alist-get 'block_id block)))
+               (cl-incf pending)
+               (rexel--request
+                conn (concat rexel--tunnel-creator ".info")
+                `((session_id . ,sid) (block_id . ,bid))
+                (lambda (info _err)
+                  (if (and (alist-get 'ssh_agent info)
+                           (memq forward rexel--forwards))
+                      (rexel--forward-close-block conn sid bid #'done)
+                    (done)))))))
+         (done))))))
 
 (defun rexel--forward-ask-port (forward)
   "Ask the server for the port the block of the reverse FORWARD listens on."
@@ -393,11 +448,13 @@ still being made is closed when it arrives, and THEN called after that."
   (seq-filter (lambda (forward) (eq buf (rexel--forward-buffer forward)))
               rexel--forwards))
 
-(defun rexel--session-forwards (conn sid)
-  "Return the forwards whose tunnel blocks session SID on CONN holds."
+(defun rexel--session-forwards (conn &optional sid)
+  "Return the forwards whose tunnel blocks session SID on CONN holds.
+Without SID, return those of every session on CONN."
   (seq-filter (lambda (forward)
                 (and (eq conn (rexel--forward-conn forward))
-                     (equal sid (rexel--forward-session forward))))
+                     (or (null sid)
+                         (equal sid (rexel--forward-session forward)))))
               rexel--forwards))
 
 (defun rexel--forward-block-closed (conn bid)
@@ -431,7 +488,10 @@ relays whose ticket was requested on the dropped connection ask again."
                (setf (rexel--forward-taking forward) nil)
                (if err
                    (progn (rexel--forward-close-block conn sid bid)
-                          (rexel--forward-make-block forward))
+                          ;; An agent tunnel another client made meanwhile
+                          ;; stays.
+                          (rexel--forward-make-block
+                           forward (and (rexel--forward-agent forward) t)))
                  (rexel--forward-start-relays forward)
                  ;; The answer naming its port went with the connection.
                  (when (and (rexel--forward-reverse forward)
@@ -549,20 +609,22 @@ One that names another client is ignored."
       (push relay (rexel--forward-relays forward))
       (setf (rexel--relay-client relay)
             (ignore-errors
-              (make-network-process
-               :name (format "rexel forward %s:%d" (rexel--forward-host forward)
-                             (rexel--forward-port forward))
-               :host (rexel--forward-host forward)
-               :service (rexel--forward-port forward)
-               :nowait t :coding 'binary :noquery t
-               :plist (list :forward forward :relay relay)
-               :filter #'rexel--relay-filter
-               :sentinel #'rexel--relay-sentinel)))
+              (apply #'make-network-process
+                     :name (concat "rexel " (rexel--forward-name forward))
+                     :nowait t :coding 'binary :noquery t
+                     :plist (list :forward forward :relay relay)
+                     :filter #'rexel--relay-filter
+                     :sentinel #'rexel--relay-sentinel
+                     (if-let* ((agent (rexel--forward-agent forward)))
+                         (list :family 'local :service agent)
+                       (list :host (rexel--forward-host forward)
+                             :service (rexel--forward-port forward))))))
       ;; The server resets a connection whose stream is not opened within
       ;; 30 s, so the stream does not wait for the target.  One to a target
-      ;; that cannot be reached is opened too, and ended at once.
+      ;; that cannot be reached is opened too, and ended at once: no
+      ;; sentinel tells of a socket that is gone.
       (rexel--relay-start relay)
-      (unless (rexel--relay-client relay)
+      (unless (process-live-p (rexel--relay-client relay))
         (rexel--relay-queue relay 'out 'eof)))))
 
 (defun rexel--relay-start (relay)
@@ -594,12 +656,12 @@ One that names another client is ignored."
   "Connect the stream of RELAY to the data endpoint with TICKET."
   (setf (rexel--relay-state relay) 'welcome
         (rexel--relay-ws relay)
-        (with-current-buffer (rexel--forward-buffer (rexel--relay-forward relay))
-          (rexel--open-data-ws
-           "rex.data.bytes.v1" (rexel--hello ticket)
-           (lambda (_ws frame)
-             (rexel--on-relay-message relay (websocket-frame-payload frame)))
-           (lambda (_ws) (rexel--relay-close relay))))))
+        (rexel--open-data-ws
+         "rex.data.bytes.v1" (rexel--hello ticket)
+         (lambda (_ws frame)
+           (rexel--on-relay-message relay (websocket-frame-payload frame)))
+         (lambda (_ws) (rexel--relay-close relay))
+         (rexel--forward-conn (rexel--relay-forward relay)))))
 
 (defun rexel--on-relay-message (relay bytes)
   "Handle BYTES, one message of the data stream of RELAY.
@@ -728,8 +790,9 @@ nothing yet."
     (let ((forward (rexel--relay-forward relay)))
       (setf (rexel--forward-relays forward)
             (delq relay (rexel--forward-relays forward))))
-    (when (process-live-p (rexel--relay-client relay))
-      (delete-process (rexel--relay-client relay)))
+    ;; A connection that failed is no live process, and one all the same.
+    (when-let* ((client (rexel--relay-client relay)))
+      (delete-process client))
     (when-let* ((ws (rexel--relay-ws relay)))
       (ignore-errors (delete-process (websocket-conn ws))))))
 
@@ -924,8 +987,10 @@ With REVERSE, read the target of a reverse forward from there."
         (user-error "Not a port, a host:port or a URL: %s" string))))
 
 (defun rexel--forward-show (forward)
-  "Say what FORWARD forwards and put its URL in the kill ring."
-  (kill-new (rexel--forward-url forward))
+  "Say what FORWARD forwards and put its URL in the kill ring.
+An ssh agent forward has no URL."
+  (unless (rexel--forward-agent forward)
+    (kill-new (rexel--forward-url forward)))
   (message "rexel: %s" (rexel--forward-describe forward)))
 
 (defun rexel--forward-choose (ports)
@@ -985,10 +1050,10 @@ listening on the port."
                      (message "%s" (error-message-string err))))))))))))))
 
 (defun rexel--forward-ensure-context ()
-  "Signal an error unless this buffer's block can have a port forwarded."
+  "Signal an error unless this buffer's block can have a forward."
   (rexel--ensure-block-buffer-context)
   (unless (rexel--conn-host rexel--conn)
-    (user-error "This block runs on this machine; its ports need no forward"))
+    (user-error "This block runs on this machine and needs no forward"))
   (when (member rexel--session-id (rexel--conn-attaching rexel--conn))
     (user-error "The session is still being reattached")))
 
@@ -1014,8 +1079,48 @@ with its block."
     (when (rexel--forward-listen-port forward)
       (rexel--forward-show forward))))
 
+(defun rexel-forward-ssh-agent (&optional socket)
+  "Forward this machine's ssh agent to the session of the current block.
+ssh and git in every terminal of the session then use the keys of the
+agent at SOCKET, by default the one SSH_AUTH_SOCK names, and the keys
+stay on this machine.  Interactively, a prefix argument reads SOCKET.
+
+A session has one forwarded agent: this one replaces that of another
+Rex client.  It ends with `rexel-port-forward-close', a detach and its
+session.  Whoever can act as the account the server runs as can use the
+agent meanwhile, as with ssh -A.  A shell whose startup files set
+SSH_AUTH_SOCK does not reach it."
+  (interactive
+   (progn
+     (rexel--forward-ensure-context)
+     (list (and current-prefix-arg
+                (let ((socket (getenv "SSH_AUTH_SOCK")))
+                  (read-file-name "Socket of the ssh agent: "
+                                  (and socket (file-name-directory socket))
+                                  socket t))))))
+  (rexel--forward-ensure-context)
+  (let* ((socket (or socket (getenv "SSH_AUTH_SOCK")))
+         (socket (if (member socket '(nil ""))
+                     (user-error "SSH_AUTH_SOCK names no ssh agent")
+                   (expand-file-name socket)))
+         (old (seq-find #'rexel--forward-agent
+                        (rexel--session-forwards rexel--conn rexel--session-id))))
+    (unless (file-exists-p socket)
+      (user-error "No ssh agent at %s" socket))
+    (if (and old (equal socket (rexel--forward-agent old)))
+        (when (rexel--forward-listen-port old)
+          (rexel--forward-show old))
+      ;; The new tunnel replaces the old one, should that still be there.
+      (when old
+        (rexel--forward-close old))
+      (let ((forward (rexel--make-forward
+                      :conn rexel--conn :session rexel--session-id
+                      :reverse t :agent socket)))
+        (push forward rexel--forwards)
+        (rexel--forward-make-block forward)))))
+
 (defun rexel-port-forward-close (forward)
-  "Close FORWARD, one of `rexel-port-forward' or `rexel-port-forward-reverse'.
+  "Close FORWARD, of a port or of the ssh agent.
 Interactively, read one of the open forwards.
 Only one is closed without asking."
   (interactive
@@ -1024,7 +1129,7 @@ Only one is closed without asking."
           (or (mapcar (lambda (forward)
                         (cons (rexel--forward-describe forward) forward))
                       rexel--forwards)
-              (user-error "No port is forwarded")))))
+              (user-error "Nothing is forwarded")))))
   (rexel--forward-close forward)
   (message "rexel: closed the %s" (rexel--forward-name forward)))
 

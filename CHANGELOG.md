@@ -10,6 +10,14 @@ All notable changes to this project will be documented in this file.
   the file in Emacs.  Rexel asks first; `rexel-open-urls` set to `t`
   opens what a program on the server's machine asks for unasked, and
   `nil` refuses.
+- `rexel-forward-ssh-agent` forwards this machine's ssh agent to the
+  terminals of a session on another machine's server, as `ssh -A` does:
+  ssh and git there use its keys, which stay on this machine.  It
+  replaces the agent another Rex client forwards to the session and ends
+  with `rexel-port-forward-close`, a detach or its session.
+
+### Changed
+- Requires Rex 1.0.0 or later, for its API revision 31.
 
 ## [0.7.0] — 2026-11-30
 
