@@ -30,6 +30,10 @@ All notable changes to this project will be documented in this file.
 ### Changed
 - Requires Rex 1.0.0 or later, for its API revision 31.
 
+### Fixed
+- Emacs before version 31 used a whole CPU core for as long as a server
+  at an `ssh://` address was connected.
+
 ## [0.7.0] — 2026-11-30
 
 ### Added

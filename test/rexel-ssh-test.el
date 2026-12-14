@@ -188,6 +188,14 @@ It prints a greeting first, as a shell's startup files can.")
       (should (rexel-test--until (lambda () (null rexel--ssh-forwards))))
       (should-not (rexel--ssh-local-socket endpoint)))))
 
+(ert-deftest rexel-test-ssh-forward-output-not-read ()
+  "Emacs does not read the standard output of a forwarding ssh."
+  (rexel-test--with-ssh (lambda (_args) "sleep 30")
+    (let ((endpoint "ssh://devbox/run/rex.sock"))
+      (rexel--ssh-open endpoint #'ignore)
+      (should (eq t (process-filter
+                     (rexel--ssh-process (rexel--ssh-get endpoint))))))))
+
 (ert-deftest rexel-test-ssh-forward-fails ()
   "ssh's last line on its standard error says why it does not forward."
   (pcase-dolist (`(,script ,failure)

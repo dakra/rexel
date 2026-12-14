@@ -285,6 +285,10 @@ The forward SSH is ready once ssh has logged in and made the socket."
            "--" destination)
      (lambda (status _output)
        (rexel--ssh-finish ssh (rexel--ssh-failure ssh status destination))))
+    ;; ssh -N closes its standard output once it has logged in, and before
+    ;; Emacs 31 a pipe at end of file keeps Emacs busy (Bug#79436).
+    (when-let* ((process (rexel--ssh-process ssh)))
+      (set-process-filter process t))
     (setq timer (run-at-time 0.05 0.05
                              (lambda ()
                                (cond ((not (rexel--ssh-current-p ssh))
