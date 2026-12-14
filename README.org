@@ -494,7 +494,7 @@ longer.  A cancelled upload, or one whose connection drops or stalls, types
 nothing and is not resumed.
 
 The exception is this machine's server: a local file is not copied, and
-Rexel types its own path.
+Rexel types its own path, quoted for the block's shell.
 
 * Downloading files
 

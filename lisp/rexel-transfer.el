@@ -24,6 +24,7 @@
 (defvar rexel--block-id)
 (defvar rexel--writes)
 (defvar rexel--writes-overdue)
+(defvar rexel--shell-program)
 
 (declare-function rexel--conn-ws "rexel" (cl-x) t)
 (declare-function rexel--conn-host "rexel" (cl-x) t)
@@ -85,16 +86,19 @@ TEMP is non-nil when FILE is a copy to delete afterwards."
 (defun rexel--send-files (files)
   "Hand FILES to the program in this block by typing their paths.
 When the server runs on this machine and all FILES are local, their own
-paths are typed.  Otherwise the files are uploaded in batches of
-`rexel--upload-batch-max' and the server types the paths it stores them
-under; calls made in one command share a batch."
+paths are typed, quoted for the block's shell.  Otherwise the files are
+uploaded in batches of `rexel--upload-batch-max' and the server types the
+paths it stores them under; calls made in one command share a batch."
   (cond
    ((null rexel--conn)
     (user-error "Not connected; use M-x rexel-attach"))
    ((and (null (rexel--conn-host rexel--conn))
          (not (seq-some #'file-remote-p files)))
-    (ghostel-paste-string
-     (concat (mapconcat #'shell-quote-argument files " ") " ")))
+    (let ((shell (seq-find #'stringp rexel--shell-program)))
+      (ghostel-paste-string
+       (concat (mapconcat (lambda (file) (ghostel-quote-file-name file shell))
+                          files " ")
+               " "))))
    (t
     (dolist (file files)
       (unless (and (file-regular-p file) (file-readable-p file))

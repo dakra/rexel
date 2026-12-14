@@ -102,13 +102,17 @@ Without STATUS the connection just drops."
     payloads))
 
 (ert-deftest rexel-test-send-files-local-server-pastes-paths ()
+  "The paths are quoted for the block's shell, named by its path or argv0."
   (rexel-test--with-fake-conn sent
-    (let (pasted)
+    (let ((system-type 'gnu/linux)
+          pasted)
       (cl-letf (((symbol-function 'ghostel-paste-string)
                  (lambda (string) (push string pasted))))
-        (rexel--send-files '("/tmp/a b.png" "/tmp/c.txt")))
-      (should (equal pasted (list (concat (shell-quote-argument "/tmp/a b.png")
-                                          " /tmp/c.txt "))))
+        (setq rexel--shell-program '("/bin/zsh" "-zsh"))
+        (rexel--send-files '("/tmp/a b.png" "/tmp/c.txt"))
+        (setq rexel--shell-program '(nil "pwsh"))
+        (rexel--send-files '("/tmp/a b.png")))
+      (should (equal pasted '("'/tmp/a b.png' " "/tmp/a\\ b.png /tmp/c.txt ")))
       (should-not sent)
       (should-not rexel--upload-queue))))
 

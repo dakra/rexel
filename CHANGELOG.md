@@ -71,6 +71,9 @@ All notable changes to this project will be documented in this file.
 - A session detached, or a port forward closed, while the connection to
   the server was lost: once reconnected, Emacs stayed attached to the
   session on the server, and the forward's port stayed open there.
+- The path typed for a file dropped or pasted on a block of this
+  machine's server is quoted for the block's shell, not for that of
+  Emacs, whose escapes PowerShell and Nushell do not read.
 
 ## [0.7.0] — 2026-11-30
 
