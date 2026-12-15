@@ -795,6 +795,30 @@ of the blocks Rexel creates:
 (setq rexel-environment '("REX_CLIENT=emacs"))
 #+end_src
 
+** Events
+
+The functions in =rexel-event-functions= are called with each event a
+server sends: TYPE, PAYLOAD, SESSION-ID and HOST, the server's label.
+The events are those of the sessions Emacs is attached to and of the
+server itself, for which SESSION-ID is =nil=.  A block's event has the
+type ="block_event"= and in PAYLOAD the =block_id=, a =name= and a
+=payload= of its own.  =rex events= prints the events as they come.
+
+#+begin_src emacs-lisp
+(add-hook 'rexel-event-functions
+          (lambda (type payload _session-id _host)
+            (when (and (equal type "block_event")
+                       (equal (alist-get 'name payload) "bell"))
+              (when-let* ((buffer (rexel-block-buffer
+                                   (alist-get 'block_id payload))))
+                (message "Bell in %s" (buffer-name buffer))))))
+#+end_src
+
+The functions run before Rexel acts on the event, so the buffer of a
+block that closed is still there.  They run in the connection's process
+filter and must not prompt or wait; an error in one is shown as a
+message.
+
 * Customization
 
 | Option                                | Default                    | Meaning                                                      |
@@ -815,6 +839,7 @@ of the blocks Rexel creates:
 | =rexel-open-urls=                     | =ask=                      | What =rex open= in a block gets: =ask=, =t= or =nil=         |
 | =rexel-client-label=                  | =nil=                      | Label of this Emacs on the servers, for =rex -C LABEL=       |
 | =rexel-environment=                   | =nil=                      | Environment variables for the shells Rexel starts            |
+| =rexel-event-functions=               | =nil=                      | Functions called with each event of a server                 |
 | =rexel-prefix-key=                    | ="C-c C-r"=                | Prefix for =rexel-prefix-map= in block buffers               |
 | =rexel-autostart-server=              | =t=                        | Start a missing server here or over ssh: =t=, =ask= or =nil= |
 | =rexel-program=                       | ="rex"=                    | The Rex command-line program                                 |

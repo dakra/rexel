@@ -1,6 +1,6 @@
 {
   "name": "actions",
-  "comment": "What other packages get from rexel: an action defined in Emacs that rex do calls, with its answer, its refusals and its prompt, next to rex open; and rexel-environment in the blocks rexel creates.",
+  "comment": "What other packages get from rexel: an action defined in Emacs that rex do calls, with its answer, its refusals and its prompt, next to rex open; rexel-event-functions; and rexel-environment in the blocks rexel creates.",
   "params": {"host": "unix"},
   "variants": {
     "local": {"host": "local"},
@@ -69,6 +69,16 @@
     {"wait": "until", "pred": "(and (rexel-elate-has \"does not offer .emacs.elate-refuse\") (rexel-elate-has \"^a9=1$\"))"},
     {"eval": "(rexel-elate-do \"emacs.elate-echo text=c$((6*7))\" \"a10\")"},
     {"wait": "until", "pred": "(and (rexel-elate-has \"echo-c42\") (rexel-elate-has \"^a10=0$\"))"},
+
+    {"group": "events", "comment": "rexel-event-functions get the events of the block, and one that fails keeps nothing from the rest"},
+    {"eval": "(rexel-elate-clear-messages)"},
+    {"eval": "(progn (add-hook 'rexel-event-functions #'rexel-elate-note-event) (add-hook 'rexel-event-functions (lambda (&rest _) (error \"Hook broke\"))))"},
+    {"eval": "(rexel-elate-send \"printf '\\\\a'; echo v1=$?\\n\")"},
+    {"wait": "until", "pred": "(rexel-elate-event-p \"block_event\" \"bell\" a-sid)"},
+    {"assert": {"eval": "(rexel-elate-messages-p \"rexel: rexel-event-functions: Hook broke\")"}},
+    {"eval": "(rexel-elate-send \"echo v2-$((6*7))\\n\")"},
+    {"wait": "until", "pred": "(rexel-elate-has \"^v2-42$\")", "comment": "rexel still acts on the events"},
+    {"eval": "(setq rexel-event-functions nil)"},
 
     {"group": "environment", "comment": "a block rexel creates gets rexel-environment, and with REX_CLIENT rex do there asks this Emacs unnamed"},
     {"eval": "(setq rexel-environment (list (concat \"REX_CLIENT=\" rexel-client-label) \"REXEL_ELATE=env-42\") a-first (rexel-elate-block))"},

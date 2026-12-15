@@ -42,7 +42,8 @@
 ;; visits a file in Emacs, as `rexel-open-urls' allows.
 ;;
 ;; For other packages: `rexel-define-action' offers an action that Rex's
-;; clients call, as "rex -C LABEL do ACTION" does.
+;; clients call, as "rex -C LABEL do ACTION" does, and
+;; `rexel-event-functions' run for the events a server sends.
 ;;
 ;; Both connections are WebSockets, on a server's Unix socket or on its
 ;; network address, such as the one Rex's built-in Tailscale gives it.
@@ -233,6 +234,21 @@ With \"REX_CLIENT=LABEL\", LABEL being `rexel-client-label', \"rex do\" and
 \"rex open\" in such a block ask this Emacs, whichever client owns the block,
 and fail unless exactly one client has that label."
   :type '(repeat string))
+
+(defcustom rexel-event-functions nil
+  "Functions called with each event a Rex server sends this Emacs.
+Each is called with TYPE, PAYLOAD, SESSION-ID and HOST: the event's
+name, its fields as parsed JSON, the ID of the session it happened in,
+nil for an event of the server itself, and the server's label as
+`rexel-host' returns it.  A block's event has the type \"block_event\"
+and in PAYLOAD the `block_id', the `name', such as \"bell\", and a
+`payload' of its own.  The server sends the events of the sessions
+Emacs is attached to.
+
+The functions run before rexel acts on the event, so the buffer of a
+block that closed is still there.  They run in the connection's process
+filter and must not prompt or wait; an error in one is shown as a message."
+  :type 'hook)
 
 (defvar rexel-prefix-map)
 (defvar rexel-block-mode-map)
@@ -1014,11 +1030,30 @@ them then.  Wait up to `rexel--exit-timeout' seconds for the server's answers."
                   (< (float-time) end))
         (accept-process-output nil 0.05)))))
 
+(defun rexel--run-event-functions (conn event)
+  "Call `rexel-event-functions' for EVENT received on CONN.
+An event of a session comes inside a `session_event', and is passed
+without it."
+  (let* ((payload (alist-get 'payload event))
+         (session (equal (alist-get 'type event) "session_event"))
+         (inner (if session (alist-get 'event payload) event)))
+    (run-hook-wrapped
+     'rexel-event-functions
+     (lambda (function)
+       (condition-case err
+           (funcall function (alist-get 'type inner) (alist-get 'payload inner)
+                    (and session (alist-get 'session_id payload))
+                    (rexel--conn-host conn))
+         (error (message "rexel: rexel-event-functions: %s"
+                         (error-message-string err))))
+       nil))))
+
 (defun rexel--on-event (conn event)
-  "Handle EVENT received on CONN.
+  "Handle EVENT received on CONN, after `rexel-event-functions' ran for it.
 Handlers must tolerate events that arrive before the `session.attach'
 response or repeat a change the view already has."
   (let ((payload (alist-get 'payload event)))
+    (rexel--run-event-functions conn event)
     (pcase (alist-get 'type event)
       ("session_event"
        (let* ((sid (alist-get 'session_id payload))

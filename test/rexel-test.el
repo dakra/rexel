@@ -4903,6 +4903,44 @@ action's function runs at once."
     (should (equal '((code . "internal") (message . "Too large"))
                    (cdr (rexel-test--reply sent))))))
 
+;;; Events
+
+(ert-deftest rexel-test-event-functions ()
+  "Each event runs the functions before rexel acts on it, without its wrapper."
+  (rexel-test--with-block-buffer _sent buf
+    (let* ((conn rexel--conn)
+           (seen nil)
+           (messages nil)
+           (rexel-destroy-empty-sessions nil)
+           (rexel-event-functions
+            (list (lambda (&rest _) (error "Broke"))
+                  (lambda (type payload session host)
+                    (push (list type payload session host (buffer-live-p buf))
+                          seen)))))
+      (setf (rexel--conn-host conn) "studio")
+      (cl-letf (((symbol-function 'message)
+                 (lambda (format &rest args)
+                   (push (apply #'format format args) messages))))
+        ;; An event of the server.
+        (rexel--on-event conn '((type . "hosts_changed") (payload . ((n . 1)))))
+        (should (equal '("hosts_changed" ((n . 1)) nil "studio" t) (car seen)))
+        (should (equal '("rexel: rexel-event-functions: Broke") messages))
+        ;; A block's event.
+        (rexel--on-event
+         conn '((type . "session_event")
+                (payload . ((session_id . "k")
+                            (event . ((type . "block_event")
+                                      (payload . ((block_id . "block:00000k")
+                                                  (name . "bell")))))))))
+        (should (equal '("block_event" ((block_id . "block:00000k") (name . "bell"))
+                         "k" "studio" t)
+                       (car seen)))
+        ;; A closed block still has its buffer, which rexel then kills.
+        (rexel--on-event conn (rexel-test--block-closed "k" "block:00000k"))
+        (should (equal '("block_closed" ((block_id . "block:00000k")) "k" "studio" t)
+                       (car seen)))
+        (should-not (buffer-live-p buf))))))
+
 (ert-deftest rexel-test-environment ()
   "A new shell gets the variables of `rexel-environment'."
   (cl-flet ((options (cwd)

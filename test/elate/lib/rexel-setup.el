@@ -1286,7 +1286,7 @@ Its tunnel then has no owner, and no agent answers the terminals."
                            (label . "another client's agent"))
                          conn)))))
 
-;;; Actions
+;;; Actions and events
 
 (defvar rexel-elate-action-call nil
   "The CALL of the newest call of the action emacs.elate-echo.")
@@ -1330,6 +1330,21 @@ It names this Emacs by its label unless CLIENT is `none'."
    (format "rex %sdo %s; echo %s=$?\n"
            (if (eq client 'none) "" (format "-C %s " rexel-client-label))
            action tag)))
+
+(defvar rexel-elate-events nil
+  "The events `rexel-elate-note-event' got, each (TYPE NAME SESSION-ID HOST).")
+
+(defun rexel-elate-note-event (type payload session host)
+  "Note the event TYPE with PAYLOAD of SESSION on HOST.
+For `rexel-event-functions'."
+  (push (list type (alist-get 'name payload) session host) rexel-elate-events))
+
+(defun rexel-elate-event-p (type name session)
+  "Return non-nil when the event TYPE, of a block's NAME, came for SESSION.
+The host is that of the block buffer."
+  (and (member (list type name session (rexel-host (rexel-elate-block)))
+               rexel-elate-events)
+       t))
 
 (provide 'rexel-setup)
 ;;; rexel-setup.el ends here

@@ -30,6 +30,7 @@ All notable changes to this project will be documented in this file.
   the Rex servers, which `rex -C LABEL do ACTION` calls, and
   `rexel-remove-action` withdraws it.  `rexel-client-label` is the label
   the servers show for this Emacs.
+- `rexel-event-functions` are called with each event a server sends.
 - `rexel-environment` sets environment variables in the shells of the
   blocks rexel creates, such as `REX_CLIENT`, which has `rex do` and
   `rex open` there ask this Emacs.
