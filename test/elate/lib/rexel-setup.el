@@ -446,8 +446,10 @@ Clients whose connection was lost stay listed for a while and are skipped."
                       (buffer-local-value 'rexel--conn buffer)))))
 
 (defun rexel-elate--control (fn)
-  "Call FN with a ready control connection of its own to the server."
+  "Call FN with a ready control connection of its own to the server.
+That client has no label: the server keeps it a while after it left."
   (let* ((rexel--conns nil)
+         (rexel-client-label nil)
          (done nil)
          (conn nil))
     (rexel--connect (list nil rexel-elate-sock)
@@ -1283,6 +1285,49 @@ Its tunnel then has no owner, and no agent answers the terminals."
                                        (client_target . "/nonexistent/agent")))
                            (label . "another client's agent"))
                          conn)))))
+
+;;; Actions
+
+(defvar rexel-elate-action-call nil
+  "The CALL of the newest call of the action emacs.elate-echo.")
+
+(defun rexel-elate-label-client ()
+  "Label this Emacs for the server, after the session's label, and return it."
+  (customize-set-variable 'rexel-client-label (concat "emacs-" rexel-elate-label))
+  rexel-client-label)
+
+(defun rexel-elate-define-actions ()
+  "Define the actions the scenarios call.
+emacs.elate-echo answers with its text, emacs.elate-refuse and
+emacs.elate-fail signal, and emacs.elate-ask asks first."
+  (rexel-define-action
+   "emacs.elate-echo"
+   (lambda (args call)
+     (setq rexel-elate-action-call call)
+     `((text . ,(concat "echo-" (alist-get 'text args)))))
+   :title "Echo"
+   :args '((type . "object")
+           (properties . ((text . ((type . "string")))))
+           (required . ["text"])))
+  (rexel-define-action "emacs.elate-refuse"
+                       (lambda (&rest _) (user-error "Not now r%d" (* 6 7))))
+  (rexel-define-action "emacs.elate-fail"
+                       (lambda (&rest _) (error "Broke f%d" (* 6 7))))
+  (rexel-define-action "emacs.elate-ask"
+                       (lambda (&rest _)
+                         (if (y-or-n-p "Elate asks; answer? ")
+                             (format "yes-%d" (* 6 7))
+                           (user-error "Declined")))))
+
+(defun rexel-elate-declared-p ()
+  "Return non-nil when the server answered the newest declaration of actions."
+  (not (rexel--conn-declaring (buffer-local-value 'rexel--conn (rexel-elate-block)))))
+
+(defun rexel-elate-do (action tag)
+  "Type a command that calls ACTION, with its arguments, and prints TAG=STATUS.
+It names this Emacs by its label."
+  (rexel-elate-send
+   (format "rex -C %s do %s; echo %s=$?\n" rexel-client-label action tag)))
 
 (provide 'rexel-setup)
 ;;; rexel-setup.el ends here

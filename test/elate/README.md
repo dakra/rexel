@@ -90,6 +90,7 @@ does until the relay starts again.
 | `socket.json` | unix, tcp, ssh | `to-socket`, `listen-socket`, `listen-port`, `reverse-to-socket`, `reverse-listen-socket`, `reverse-conflict`, `redial`, `close`, `stale`, `move-tab`, `detach`, `exit` |
 | `agent.json` | unix, tcp | `forward`, `again`, `redial`, `replaced`, `replace`, `close`, `detach`, `move`, `last-block` |
 | `open.json` | local, unix | `ask`, `decline`, `unasked`, `localhost`, `file`, `refused` |
+| `actions.json` | local, unix | `action`, `arguments`, `open`, `refuse`, `prompt`, `remove`, `redial` |
 | `local.json` | — | `directory`, `command-running`, `upload-file`, `remote-file`, `drop`, `yank-media`, `exec-shell`, `port-forward` |
 
 Each scenario's `comment` and its groups' comments say what is checked.

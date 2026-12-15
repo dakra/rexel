@@ -505,7 +505,8 @@ It prints a greeting first, as a shell's startup files can.")
                                 :endpoint "ssh://b" :failure "old"))
         stopped)
     (cl-letf (((symbol-function 'rexel--ssh-close)
-               (lambda (endpoint) (push endpoint stopped))))
+               (lambda (endpoint) (push endpoint stopped)))
+              ((symbol-function 'rexel--declare-actions) #'ignore))
       (rexel--on-control-message
        conn (format "{\"type\":\"welcome\",\"protocol\":\"rex.control.v1\",\"api_revision\":%d}"
                     rexel--api-revision)))
@@ -531,7 +532,8 @@ It prints a greeting first, as a shell's startup files can.")
                              (rexel--make-conn :forwarding "ssh://b")))
          stopped)
     (cl-letf (((symbol-function 'rexel--ssh-close)
-               (lambda (endpoint) (push endpoint stopped))))
+               (lambda (endpoint) (push endpoint stopped)))
+              ((symbol-function 'rexel--declare-actions) #'ignore))
       (rexel--on-control-message
        conn (format "{\"type\":\"welcome\",\"protocol\":\"rex.control.v1\",\"api_revision\":%d}"
                     rexel--api-revision))

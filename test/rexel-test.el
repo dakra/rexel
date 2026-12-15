@@ -230,7 +230,8 @@
           (closed nil))
       (push (lambda (_conn) (setq ready t)) (rexel--conn-on-ready conn))
       (cl-letf (((symbol-function 'websocket-close)
-                 (lambda (_ws) (setq closed t))))
+                 (lambda (_ws) (setq closed t)))
+                ((symbol-function 'rexel--declare-actions) #'ignore))
         (rexel--on-control-message
          conn (json-serialize
                `((type . "welcome") (protocol . ,protocol)
@@ -391,7 +392,8 @@ signals.  `rexel--on-control-close' sets the variable `closed'."
       (should (= 2 (length dialled)))
       (should-not closed)
       ;; After a welcome a close ends the round, with \"c\" left untried.
-      (cl-letf (((symbol-function 'rexel--reattach) #'ignore))
+      (cl-letf (((symbol-function 'rexel--reattach) #'ignore)
+                ((symbol-function 'rexel--declare-actions) #'ignore))
         (rexel--on-control-message
          conn (format "{\"type\":\"welcome\",\"protocol\":\"rex.control.v1\",\"api_revision\":%d}"
                       rexel--api-revision)))
@@ -568,8 +570,8 @@ Like ghostel, it asks in the buffer of its window, and nothing without SIZE."
                (client . ((id . "client:1") (reconnect_token . "tok") (resumed . t))))))
       (should (equal "tok" (rexel--conn-token conn)))
       (should-not (rexel--conn-delay conn))
-      (should (equal "session.attach" (alist-get 'method (car sent))))
-      (should (equal "s" (alist-get 'session_id (alist-get 'payload (car sent))))))))
+      (should (equal '((session_id . "s"))
+                     (alist-get 'payload (rexel-test--find "session.attach" sent)))))))
 
 (ert-deftest rexel-test-reattach-does-not-repeat-a-write ()
   "A write in flight when the connection dropped is reported, not sent again."
@@ -4610,6 +4612,250 @@ calls ANSWER, a function."
                                    asked))
           (should (rexel-test--refused-p sent)))))))
 
+;;; Client actions
+
+(defun rexel-test--welcome-message (&optional limit)
+  "Return a control welcome, with LIMIT as the largest message taken."
+  (json-serialize
+   `((type . "welcome") (protocol . "rex.control.v1")
+     (api_revision . ,rexel--api-revision)
+     (limits . ((max_message_bytes . ,(or limit 1048576))))
+     (client . ((id . "client:1") (reconnect_token . "tok"))))))
+
+(defun rexel-test--declared (request)
+  "Return the names of the actions the `client.keymap' REQUEST declares."
+  (mapcar (lambda (action) (alist-get 'name action))
+          (alist-get 'actions (alist-get 'payload request))))
+
+(defun rexel-test--call (action &optional args block)
+  "Return the event of a call of ACTION with ARGS from BLOCK."
+  `((type . "client_perform_requested")
+    (payload . ((call_id . "7") (action . ,action) (args . ,args)
+                (origin . "cli") (session_id . "k")
+                (block_id . ,(or block "block:00000k"))
+                (requester . ((client_id . "client:9")
+                              (principal . ((kind . "peer")))))))))
+
+(defmacro rexel-test--with-actions (sent buf &rest body)
+  "Run BODY as `rexel-test--with-block-buffer' with SENT and BUF.
+No action is defined, the fake connection is the only one, and an
+action's function runs at once."
+  (declare (indent 2))
+  `(rexel-test--with-block-buffer ,sent ,buf
+     (let ((rexel--actions nil)
+           (rexel--conns (list rexel--conn)))
+       (cl-letf (((symbol-function 'rexel--prompt-later) #'funcall))
+         ,@body))))
+
+(ert-deftest rexel-test-hello-carries-label ()
+  (dolist (label '("emacs" nil))
+    (rexel-test--with-fake-conn sent
+      (let ((rexel-client-label label))
+        (rexel--send-hello rexel--conn))
+      (let ((client (alist-get 'client (car sent))))
+        (should (equal "rexel" (alist-get 'name client)))
+        (should (equal label (alist-get 'label client)))
+        (should (eq (and label t) (and (assq 'label client) t)))))))
+
+(ert-deftest rexel-test-label-connections ()
+  "A changed label goes to the connections that are welcomed."
+  (rexel-test--with-fake-conn sent
+    (let ((rexel--conns (list rexel--conn (rexel--make-conn))))
+      (let ((rexel-client-label "studio"))
+        (rexel--label-connections))
+      (should (= 1 (length sent)))
+      (should (equal '((label . "studio")) (alist-get 'payload (car sent))))
+      (let ((rexel-client-label nil))
+        (rexel--label-connections))
+      (should (equal '((label . "")) (alist-get 'payload (car sent)))))))
+
+(ert-deftest rexel-test-welcome-declares-actions ()
+  "A welcome declares the action of rex open and those defined, in order."
+  (rexel-test--with-fake-conn sent
+    (let ((rexel--actions nil)
+          (rexel--conns nil))
+      (rexel-define-action "emacs.one" #'ignore :title "One"
+                           :description "The first."
+                           :args '((type . "object")))
+      (rexel-define-action "emacs.two" #'ignore)
+      (should-not sent)
+      (rexel--on-control-message rexel--conn (rexel-test--welcome-message 4096))
+      (should (= 4096 (rexel--conn-max-bytes rexel--conn)))
+      (let* ((request (rexel-test--find "client.keymap" sent))
+             (payload (alist-get 'payload request))
+             (actions (alist-get 'actions payload)))
+        (should (equal "none" (alist-get 'server_actions payload)))
+        (should (equal '("client.url.open" "emacs.one" "emacs.two")
+                       (rexel-test--declared request)))
+        (should (equal '((name . "emacs.one") (kind . "client") (title . "One")
+                         (description . "The first.") (args . ((type . "object"))))
+                       (aref actions 1)))
+        (should (equal '((name . "emacs.two") (kind . "client")) (aref actions 2)))
+        ;; As a real message it is JSON.
+        (should (json-serialize request))))))
+
+(ert-deftest rexel-test-declare-one-in-flight ()
+  "Actions defined while a declaration is unanswered go out after its answer."
+  (rexel-test--with-fake-conn sent
+    (let ((rexel--actions nil)
+          (rexel--conns (list rexel--conn))
+          (conn rexel--conn)
+          (messages nil))
+      (rexel-define-action "emacs.one" #'ignore)
+      (rexel-define-action "emacs.two" #'ignore)
+      (rexel-define-action "emacs.three" #'ignore)
+      (should (= 1 (length sent)))
+      (should (equal '("client.url.open" "emacs.one")
+                     (rexel-test--declared (car sent))))
+      (cl-letf (((symbol-function 'message)
+                 (lambda (format &rest args)
+                   (push (apply #'format format args) messages))))
+        (rexel-test--respond conn (car sent) nil
+                             '((code . "bad_request") (message . "No"))))
+      (should (equal '("rexel: client.keymap: No (bad_request)") messages))
+      (should (= 2 (length sent)))
+      (should (equal '("client.url.open" "emacs.one" "emacs.two" "emacs.three")
+                     (rexel-test--declared (car sent))))
+      (rexel-test--respond conn (car sent) nil)
+      (should (= 2 (length sent)))
+      ;; An action defined again keeps its place, and one removed is gone.
+      (rexel-define-action "emacs.two" #'ignore :title "Two")
+      (should (equal '("client.url.open" "emacs.one" "emacs.two" "emacs.three")
+                     (rexel-test--declared (car sent))))
+      (rexel-test--respond conn (car sent) nil)
+      (rexel-remove-action "emacs.one")
+      (should (equal '("client.url.open" "emacs.two" "emacs.three")
+                     (rexel-test--declared (car sent))))
+      ;; A connection that dropped declares nothing until it is welcomed.
+      (cl-letf (((symbol-function 'rexel--forget-conn) #'ignore)
+                ((symbol-function 'message) #'ignore))
+        (rexel--on-control-close conn))
+      (should-not (rexel--conn-declaring conn))
+      (rexel-remove-action "emacs.two")
+      (should (= 4 (length sent)))
+      (rexel--on-control-message conn (rexel-test--welcome-message))
+      (should (= 5 (length sent)))
+      (should (equal '("client.url.open" "emacs.three")
+                     (rexel-test--declared (car sent)))))))
+
+(ert-deftest rexel-test-declaration-not-sent ()
+  "A declaration that cannot be sent keeps nothing from the welcome."
+  (rexel-test--with-fake-conn _sent
+    (let ((conn rexel--conn)
+          (rexel--actions nil)
+          (rexel--conns nil)
+          (ready nil)
+          (messages nil))
+      (push (lambda (_conn) (setq ready t)) (rexel--conn-on-ready conn))
+      (cl-letf (((symbol-function 'rexel--send)
+                 (lambda (&rest _) (error "Too large")))
+                ((symbol-function 'message)
+                 (lambda (format &rest args)
+                   (push (apply #'format format args) messages))))
+        (rexel--on-control-message conn (rexel-test--welcome-message)))
+      (should ready)
+      (should (member "rexel: client.keymap: Too large" messages))
+      (should-not (rexel--conn-declaring conn))
+      (should (hash-table-empty-p (rexel--conn-pending conn))))))
+
+(ert-deftest rexel-test-declare-after-reattach ()
+  "After a redial the sessions are being attached before the declaration goes out."
+  (rexel-test--with-fake-conn sent
+    (let ((conn rexel--conn)
+          (rexel--actions nil)
+          (rexel--conns nil)
+          (attaching nil))
+      (setf (rexel--conn-sessions conn) (list (cons "k" "work"))
+            (rexel--conn-delay conn) 1)
+      (cl-letf (((symbol-function 'rexel--send)
+                 (lambda (conn object)
+                   (when (equal "client.keymap" (alist-get 'method object))
+                     (setq attaching (copy-sequence (rexel--conn-attaching conn))))
+                   (push object sent)))
+                ((symbol-function 'message) #'ignore))
+        (rexel--on-control-message conn (rexel-test--welcome-message)))
+      (should (rexel-test--find "client.keymap" sent))
+      (should (equal '("k") attaching)))))
+
+(ert-deftest rexel-test-define-action-checks ()
+  "An action that cannot be declared is not defined."
+  (let ((rexel--actions nil)
+        (rexel--conns nil))
+    (should-error (rexel-define-action "client.url.open" #'ignore))
+    (should-error (rexel-define-action "emacs.bad" #'ignore :args 'no-json))
+    (should-not rexel--actions)))
+
+(ert-deftest rexel-test-perform-action ()
+  "A call runs the action's function, and its value is the answer."
+  (rexel-test--with-actions sent buf
+    (let ((conn rexel--conn)
+          (seen nil)
+          (value '((name . "x") (list . [1 2]))))
+      (setf (rexel--conn-host conn) "studio")
+      (rexel-define-action "emacs.echo"
+                           (lambda (args call) (setq seen (list args call)) value))
+      (setq sent nil)
+      (rexel--on-event conn (rexel-test--call "emacs.echo" '((text . "hi"))))
+      (should (equal '((text . "hi")) (car seen)))
+      (should (equal `((host . "studio") (buffer . ,buf) (session_id . "k")
+                       (block_id . "block:00000k") (origin . "cli")
+                       (requester . ((client_id . "client:9")
+                                     (principal . ((kind . "peer"))))))
+                     (cadr seen)))
+      (should (equal `(result . ,value) (rexel-test--reply sent)))
+      ;; The caller gave up meanwhile.
+      (cl-letf (((symbol-function 'message)
+                 (lambda (&rest _) (error "Reported"))))
+        (rexel-test--respond conn (car sent) nil '((code . "not_found"))))
+      ;; No value is null, and a block rexel does not show has no buffer.
+      (setq value nil sent nil)
+      (rexel--on-event conn (rexel-test--call "emacs.echo" nil "block:other"))
+      (should-not (car seen))
+      (should-not (alist-get 'buffer (cadr seen)))
+      (should (equal '(result . :null) (rexel-test--reply sent))))))
+
+(ert-deftest rexel-test-perform-action-fails ()
+  "A call that cannot be answered with a value is answered with an error."
+  (pcase-dolist (`(,function ,code ,text ,reported)
+                 `((,(lambda (&rest _) (user-error "Not now")) "refused" "Not now" nil)
+                   (,(lambda (&rest _) (signal 'quit nil)) "refused" "Quit in Emacs" nil)
+                   (,(lambda (&rest _) (error "Broke")) "internal" "Broke" t)
+                   ;; A value that is no JSON.
+                   (,(lambda (&rest _) 'symbol) "internal" nil t)))
+    (rexel-test--with-actions sent _buf
+      (let ((messages nil))
+        (rexel-define-action "emacs.fail" function)
+        (setq sent nil)
+        (cl-letf (((symbol-function 'rexel--send)
+                   (lambda (_conn object)
+                     (json-serialize object)
+                     (push object sent)))
+                  ((symbol-function 'message)
+                   (lambda (format &rest args)
+                     (push (apply #'format format args) messages))))
+          (rexel--on-event rexel--conn (rexel-test--call "emacs.fail")))
+        (let ((reply (rexel-test--reply sent)))
+          (should (= 1 (length sent)))
+          (should (equal code (alist-get 'code (cdr reply))))
+          (when text
+            (should (equal text (alist-get 'message (cdr reply))))))
+        (should (eq reported (and messages t)))
+        (when reported
+          (should (string-prefix-p "rexel: action emacs.fail: " (car messages)))))))
+  ;; An action that is not defined, as one removed since it was declared.
+  (rexel-test--with-actions sent _buf
+    (rexel--on-event rexel--conn (rexel-test--call "emacs.none"))
+    (should (equal "not_supported"
+                   (alist-get 'code (cdr (rexel-test--reply sent))))))
+  ;; A connection lost while the function ran gets no answer.
+  (rexel-test--with-actions sent _buf
+    (let ((conn rexel--conn))
+      (rexel-define-action "emacs.slow"
+                           (lambda (&rest _) (setf (rexel--conn-client-id conn) nil)))
+      (setq sent nil)
+      (rexel--on-event conn (rexel-test--call "emacs.slow"))
+      (should-not sent))))
+
 (ert-deftest rexel-test-send-checks-size ()
   "A message over the server's limit is not sent."
   (let ((conn (rexel--make-conn
@@ -4640,6 +4886,22 @@ calls ANSWER, a function."
                (lambda (&rest _) (error "Too large"))))
       (should-error (rexel--request rexel--conn "session.list" nil #'ignore)))
     (should (hash-table-empty-p (rexel--conn-pending rexel--conn)))))
+
+(ert-deftest rexel-test-perform-action-too-large ()
+  "An answer the server would not take is answered with an error."
+  (rexel-test--with-actions sent _buf
+    (rexel-define-action "emacs.big" (lambda (&rest _) (make-string 100 ?x)))
+    (setq sent nil)
+    (cl-letf (((symbol-function 'rexel--send)
+               (lambda (_conn object)
+                 (when (> (string-bytes (json-serialize object)) 150)
+                   (error "Too large"))
+                 (push object sent)))
+              ((symbol-function 'message) #'ignore))
+      (rexel--on-event rexel--conn (rexel-test--call "emacs.big")))
+    (should (= 1 (length sent)))
+    (should (equal '((code . "internal") (message . "Too large"))
+                   (cdr (rexel-test--reply sent))))))
 
 (provide 'rexel-test)
 ;;; rexel-test.el ends here

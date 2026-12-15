@@ -41,6 +41,9 @@
 ;; `rex open' in a block opens a link in this machine's browser and
 ;; visits a file in Emacs, as `rexel-open-urls' allows.
 ;;
+;; For other packages: `rexel-define-action' offers an action that Rex's
+;; clients call, as "rex -C LABEL do ACTION" does.
+;;
 ;; Both connections are WebSockets, on a server's Unix socket or on its
 ;; network address, such as the one Rex's built-in Tailscale gives it.
 ;; A server at an ssh:// address is reached through ssh, which forwards
@@ -206,6 +209,20 @@ Anything else is refused."
                  (const :tag "Open it" t)
                  (const :tag "Refuse" nil)))
 
+(defcustom rexel-client-label nil
+  "Label the Rex servers show for this Emacs, or nil for none.
+Rex's command line names a client by its label, as in \"rex -C LABEL do
+ACTION\"; see `rexel-define-action'.  A label has at most 64 bytes.  rex
+refuses one that two clients of a server have, as two Emacs sessions
+with the same value do.  Set with Customize or `customize-set-variable',
+it also labels the connections that are open; set otherwise, those
+opened later."
+  :type '(choice (const :tag "None" nil) string)
+  :set (lambda (symbol label)
+         (set-default symbol label)
+         (when (fboundp 'rexel--label-connections)
+           (rexel--label-connections))))
+
 (defvar rexel-prefix-map)
 (defvar rexel-block-mode-map)
 
@@ -287,11 +304,13 @@ MOVING has a (BLOCK-ID . SESSION-ID) for each block whose tab
 `session.transfer_window' moves to that session, until its answer.
 BUSY has a session's ID once for each unanswered request of
 `rexel--busy-request' naming it.
+DECLARING is non-nil while a `client.keymap' that declares the actions
+is unanswered, and `again' once they changed since it was sent.
 
 TRAMP is the TRAMP prefix of the remote directory the server was last
 used for, see `rexel--connect-directory'."
   ws endpoints endpoint untried forwarding failure host client-id token timer
-  delay attaching closing held moving busy tramp max-bytes
+  delay attaching closing held moving busy tramp max-bytes declaring
   (next-id 0)
   (pending (make-hash-table :test #'equal))
   (sessions nil)
@@ -768,7 +787,9 @@ Without the forward, dial the endpoints CONN has not tried yet."
                           `((reconnect_token . ,(rexel--conn-token conn))))
                       (client . ((kind . "other")
                                  (name . "rexel")
-                                 (version . ,(or rexel--version "unknown")))))))
+                                 (version . ,(or rexel--version "unknown"))
+                                 ,@(when rexel-client-label
+                                     `((label . ,rexel-client-label))))))))
 
 (defun rexel--on-dial-close (conn)
   "Handle the close of CONN's control connection.
@@ -860,6 +881,9 @@ Return non-nil if there were any."
                             "re-attached as a new client")
                           (rexel--conn-name conn))
                  (rexel--reattach conn))
+               ;; After `rexel--reattach': typing can run while this write
+               ;; waits for room, and must find the sessions being attached.
+               (rexel--declare-actions conn)
                (let ((callbacks (nreverse (rexel--conn-on-ready conn))))
                  (setf (rexel--conn-on-ready conn) nil)
                  (dolist (callback callbacks) (funcall callback conn))))
@@ -886,7 +910,8 @@ reading until `rexel-attach' reuses them."
         (rexel--conn-client-id conn) nil
         (rexel--conn-closing conn) nil
         (rexel--conn-held conn) nil
-        (rexel--conn-busy conn) nil)
+        (rexel--conn-busy conn) nil
+        (rexel--conn-declaring conn) nil)
   ;; The answer of a move went with the connection.  The view of whichever
   ;; session has a block streams its closed buffer again.
   (pcase-dolist (`(,bid . ,target) (cl-shiftf (rexel--conn-moving conn) nil))
@@ -2758,16 +2783,19 @@ A long name shows without its middle, which keeps who asks in view."
                         (- (length name) 400) (substring name -100))
               name))))
 
+(defconst rexel--open-action "client.url.open"
+  "The action `rex open' asks for.")
+
 (defun rexel--on-perform (conn payload)
   "Answer PAYLOAD, a request from a client of CONN's server to act here.
-The one action is `client.url.open'; see `rexel-open-urls'."
+The action is `client.url.open', see `rexel-open-urls', or one of
+`rexel-define-action'."
   (let* ((id (alist-get 'call_id payload))
          (principal (alist-get 'principal (alist-get 'requester payload)))
          ;; A program on the server's machine, as `rex open' in a block is.
          (program (member (alist-get 'kind principal) '("peer" "windows_peer"))))
-    (if (not (equal (alist-get 'action payload) "client.url.open"))
-        (rexel--perform-reply conn id "not_supported"
-                              "rexel opens URLs and files, nothing else")
+    (if (not (equal (alist-get 'action payload) rexel--open-action))
+        (rexel--perform-action conn payload)
       (condition-case err
           (let* ((target (rexel--open-target
                           conn (ignore-errors
@@ -2851,6 +2879,151 @@ block's buffer does, and a copy of a file is fetched through the block."
       (error
        (message "rexel: cannot open %s: %s" name (error-message-string err))
        (rexel--perform-reply conn id "internal" "Emacs could not open it")))))
+
+
+;;; Client actions
+
+;; A client declares the actions it performs with `client.keymap'.  The
+;; server then refuses a `client.perform' of any other action, so the
+;; declaration always has that of `rex open'.
+
+(defvar rexel--actions nil
+  "The actions of `rexel-define-action', the one defined last first.
+An action defined again keeps its place.  Each is (NAME . PROPERTIES),
+a plist with :function and what was given of :title, :description and
+:args.")
+
+(defun rexel--ready-conns ()
+  "Return the connections that are open and welcomed."
+  (seq-filter #'rexel--ready-p rexel--conns))
+
+(defun rexel--label-connections ()
+  "Give the open connections the label `rexel-client-label'."
+  (dolist (conn (rexel--ready-conns))
+    (rexel--request conn "client.set_label"
+                    `((label . ,(or rexel-client-label ""))))))
+
+(defun rexel--action-object (name properties)
+  "Return the `client.keymap' entry of the action NAME with PROPERTIES."
+  `((name . ,name) (kind . "client")
+    ,@(cl-loop for (key . field) in '((:title . title)
+                                      (:description . description)
+                                      (:args . args))
+               for value = (plist-get properties key)
+               when value collect (cons field value))))
+
+(defun rexel--declare-actions (conn)
+  "Tell CONN's server the actions this Emacs performs.
+The server runs requests in no order, so one declaration is in flight at
+a time, and a change made meanwhile is declared after its answer.  One
+that cannot be sent is shown as a message."
+  (if (rexel--conn-declaring conn)
+      (setf (rexel--conn-declaring conn) 'again)
+    (setf (rexel--conn-declaring conn) t)
+    (condition-case err
+        (rexel--request
+         conn "client.keymap"
+         `((server_actions . "none")
+           (actions
+            . ,(vconcat
+                (list (rexel--action-object
+                       rexel--open-action
+                       '(:title "Open URL"
+                         :args ((type . "object")
+                                (properties . ((url . ((type . "string")))))
+                                (required . ["url"])))))
+                (mapcar (lambda (action)
+                          (rexel--action-object (car action) (cdr action)))
+                        (reverse rexel--actions)))))
+         (lambda (_result err)
+           (let ((again (eq (rexel--conn-declaring conn) 'again)))
+             (setf (rexel--conn-declaring conn) nil)
+             (when err
+               (message "rexel: client.keymap: %s" (rexel--error-string err)))
+             (when again
+               (rexel--declare-actions conn)))))
+      (error
+       (setf (rexel--conn-declaring conn) nil)
+       (message "rexel: client.keymap: %s" (error-message-string err))))))
+
+(defun rexel-define-action (name function &rest properties)
+  "Let the clients of the Rex servers call FUNCTION as the action NAME.
+Another client calls it with `client.perform', as Rex's command line
+does for \"rex -C LABEL do NAME\", LABEL being `rexel-client-label'.  NAME
+has a dot in it, as in \"emacs.buffer-name\": rex takes a name without
+one for an action of Rex's configuration file.  PROPERTIES is a plist.
+:title and :description say what the action does, and :args is the JSON
+Schema of its arguments as `json-serialize' takes it, which the server
+holds the arguments of a call to.  Defining NAME again replaces the
+action.
+
+FUNCTION is called with ARGS and CALL.  ARGS are the arguments as parsed
+JSON: an object is an alist with symbol keys, an array a vector, and null
+and false are nil.  CALL is an alist about the call, with these keys:
+
+`host'       The label of the server the call came from, as `rexel-host'
+             returns it.
+`buffer'     The buffer of the block the caller named, if it has one.
+`session_id', `block_id'
+             The session and the block the caller named, unchecked.
+`origin'     What caused the call, such as \"cli\".
+`requester'  The calling client, as the server sent it; its `principal'
+             is who the server identified it as.
+
+FUNCTION's value is the answer, encoded with `json-serialize', nil as
+null.  A `user-error' or a quit refuses the call, with its message, and
+another error fails it.  FUNCTION runs from a timer and may prompt; the
+caller waits 10 seconds, or as long as it asked for, at most 30.
+
+Every client of a server Emacs is connected to can call the action, so
+every program of the server's account on its machine can, with the ARGS
+it chooses."
+  (when (equal name rexel--open-action)
+    (error "The action %s is rexel's own" name))
+  ;; A property that is no JSON would fail every later declaration.
+  (ignore (json-serialize (rexel--action-object name properties)))
+  (setf (alist-get name rexel--actions nil nil #'equal)
+        `(:function ,function ,@properties))
+  (mapc #'rexel--declare-actions (rexel--ready-conns)))
+
+(defun rexel-remove-action (name)
+  "Stop offering the action NAME of `rexel-define-action'."
+  (setf (alist-get name rexel--actions nil t #'equal) nil)
+  (mapc #'rexel--declare-actions (rexel--ready-conns)))
+
+(defun rexel--perform-action (conn payload)
+  "Answer PAYLOAD, a request on CONN for an action of `rexel-define-action'.
+Its function runs from a timer, as it may prompt."
+  (let* ((id (alist-get 'call_id payload))
+         (name (alist-get 'action payload))
+         (function (plist-get (cdr (assoc name rexel--actions)) :function))
+         (bid (alist-get 'block_id payload)))
+    (if (not function)
+        (rexel--perform-reply conn id "not_supported"
+                              (format "Emacs offers no action %s" name))
+      (rexel--prompt-later
+       (lambda ()
+         (condition-case err
+             (let* ((buffer (gethash bid (rexel--conn-blocks conn)))
+                    (result
+                     (funcall function (alist-get 'args payload)
+                              `((host . ,(rexel--conn-host conn))
+                                (buffer . ,(and (buffer-live-p buffer) buffer))
+                                (session_id . ,(alist-get 'session_id payload))
+                                (block_id . ,bid)
+                                (origin . ,(alist-get 'origin payload))
+                                (requester . ,(alist-get 'requester payload))))))
+               (when (rexel--ready-p conn)
+                 (rexel--request conn "client.reply"
+                                 `((call_id . ,id) (result . ,(or result :null)))
+                                 #'ignore)))
+           (quit (rexel--perform-reply conn id "refused" "Quit in Emacs"))
+           (user-error
+            (rexel--perform-reply conn id "refused" (error-message-string err)))
+           (error
+            (message "rexel: action %s: %s" name (error-message-string err))
+            (rexel--perform-reply conn id "internal"
+                                  (error-message-string err)))))))))
 
 
 ;;; For other packages

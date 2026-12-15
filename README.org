@@ -730,6 +730,61 @@ the blocks of a session that is detached or destroyed (=kill-buffer-hook=).
               (rexel-block-buffers)))
 #+end_src
 
+** Actions for Rex's clients
+
+A Rex client can ask another one to perform an action, as Rex's command
+line does with =rex -C CLIENT do ACTION=.  =(rexel-define-action NAME
+FUNCTION :title TITLE :description TEXT :args SCHEMA)= offers one of
+this Emacs, and =(rexel-remove-action NAME)= withdraws it.  NAME has a
+dot in it; a name without one is an action of Rex's configuration file.
+
+#+begin_src emacs-lisp
+(setopt rexel-client-label "emacs")
+
+(rexel-define-action
+ "emacs.message"
+ (lambda (args _call)
+   (message "%s" (alist-get 'text args))
+   nil)
+ :title "Show a message"
+ :args '((type . "object")
+         (properties . ((text . ((type . "string")))))
+         (required . ["text"])))
+#+end_src
+
+#+begin_src sh
+make; rex -C emacs do emacs.message text="make: $?"
+#+end_src
+
+=rexel-client-label= is the label the server shows for this Emacs and
+=-C= names.  rex refuses a label two clients have, as two Emacs sessions
+with the same one do; =rex client ls= lists the clients with their IDs,
+which =-C= takes too.  =rex -C emacs actions= lists what Emacs offers.
+
+FUNCTION is called with the arguments as parsed JSON, an object as an
+alist with symbol keys, and with an alist about the call:
+
+| Key                      | Value                                                                           |
+|--------------------------+---------------------------------------------------------------------------------|
+| =host=                   | The label of the server the call came from, as =rexel-host= returns it.         |
+| =buffer=                 | The buffer of the block the caller named, as with =-b "$REX_BLOCK"=, or =nil=.  |
+| =session_id=, =block_id= | The session and the block the caller named, unchecked.                          |
+| =origin=                 | What caused the call, such as ="cli"=.                                          |
+| =requester=              | The calling client as the server sent it; its =principal= is who it runs as.    |
+
+Its value is the answer, encoded with =json-serialize=, which =rex do=
+prints.  A =user-error= or a quit refuses the call with its message, and
+another error fails it and is shown in Emacs.  The function runs from a
+timer and may prompt; the caller waits ten seconds, or as long as its
+=--timeout= says, at most thirty.  SCHEMA is the JSON Schema of the arguments,
+which the server holds a call to before Emacs sees it.
+
+Every client of a server Emacs is connected to can call an action, and
+every program that runs as the server's account on its machine can be
+such a client and choose the arguments.  An action that evaluates code,
+runs a command or visits a file it is given hands this Emacs to those
+programs, also to the ones on another machine's server.
+
 * Customization
 
 | Option                                | Default                    | Meaning                                                      |
@@ -748,6 +803,7 @@ the blocks of a session that is detached or destroyed (=kill-buffer-hook=).
 | =rexel-port-forward-when-port-closes= | =remember=                 | A forward whose port closed: =remember=, =close= or =keep=   |
 | =rexel-port-forward-links=            | =t=                        | Open links to localhost through a forward                    |
 | =rexel-open-urls=                     | =ask=                      | What =rex open= in a block gets: =ask=, =t= or =nil=         |
+| =rexel-client-label=                  | =nil=                      | Label of this Emacs on the servers, for =rex -C LABEL=       |
 | =rexel-prefix-key=                    | ="C-c C-r"=                | Prefix for =rexel-prefix-map= in block buffers               |
 | =rexel-autostart-server=              | =t=                        | Start a missing server here or over ssh: =t=, =ask= or =nil= |
 | =rexel-program=                       | ="rex"=                    | The Rex command-line program                                 |

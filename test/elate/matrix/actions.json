@@ -1,0 +1,83 @@
+{
+  "name": "actions",
+  "comment": "What other packages get from rexel: an action defined in Emacs that rex do calls, with its answer, its refusals and its prompt, next to rex open.",
+  "params": {"host": "unix"},
+  "variants": {
+    "local": {"host": "local"},
+    "unix": {"host": "unix"}
+  },
+  "defaults": {"timeout": 20},
+  "session": {"ui": "tty", "size": "120x36", "eval_file": ["../lib/rexel-setup.el"]},
+  "steps": [
+    {"group": "setup"},
+    {"eval": "(rexel-elate-start \"{{host}}\")"},
+    {"wait": "until", "pred": "(rexel-elate-live-p)"},
+    {"eval": "(delete-other-windows)"},
+    {"eval": "(rexel-elate-shell)"},
+    {"wait": "until", "pred": "(rexel-elate-prompt-p)"},
+    {"wait": "until", "pred": "(rexel-elate-owned-p)"},
+    {"eval": "(setq rexel-open-urls t rexel-elate-browsed nil a-sid (rexel-session-id (rexel-elate-block)))"},
+    {"eval": "(rexel-elate-label-client)", "comment": "set while connected, so the label goes out with client.set_label"},
+    {"eval": "(rexel-elate-define-actions)"},
+    {"wait": "until", "pred": "(rexel-elate-declared-p)", "comment": "the server has the actions before a call asks for one"},
+
+    {"group": "action", "comment": "an action defined in Emacs runs for rex -C LABEL do, with its arguments and the block the caller names, and its value is the answer"},
+    {"eval": "(rexel-elate-do \"emacs.elate-echo text=a$((6*7)) -b $REX_BLOCK\" \"a1\")"},
+    {"wait": "until", "pred": "(and (rexel-elate-has \"echo-a42\") (rexel-elate-has \"^a1=0$\"))"},
+    {"assert": {"eval": "(eq (alist-get 'buffer rexel-elate-action-call) (rexel-elate-block))"}},
+    {"assert": {"eval": "(equal (list (alist-get 'host rexel-elate-action-call) (alist-get 'session_id rexel-elate-action-call) (alist-get 'origin rexel-elate-action-call)) (list (rexel-host (rexel-elate-block)) a-sid \"cli\"))"}},
+    {"assert": {"eval": "(equal (alist-get 'kind (alist-get 'principal (alist-get 'requester rexel-elate-action-call))) \"peer\")"}},
+    {"eval": "(rexel-elate-do \"emacs.elate-echo text=b$((6*7))\" \"a2\")"},
+    {"wait": "until", "pred": "(and (rexel-elate-has \"echo-b42\") (rexel-elate-has \"^a2=0$\"))"},
+    {"assert": {"eval": "(not (alist-get 'buffer rexel-elate-action-call))"}, "comment": "a call that names no block has no buffer"},
+
+    {"group": "arguments", "comment": "the server holds a call to the arguments the action declares: rex do exits with 2 and Emacs is not asked"},
+    {"eval": "(setq rexel-elate-action-call nil)"},
+    {"eval": "(rexel-elate-do \"emacs.elate-echo\" \"a3\")"},
+    {"wait": "until", "pred": "(rexel-elate-has \"^a3=2$\")"},
+    {"assert": {"eval": "(null rexel-elate-action-call)"}},
+
+    {"group": "open", "comment": "rex open still asks this Emacs while it offers actions"},
+    {"eval": "(rexel-elate-send \"rex open https://example.com/act-$((6*7)); echo a4=$?\\n\")"},
+    {"wait": "until", "pred": "(member \"https://example.com/act-42\" rexel-elate-browsed)"},
+    {"wait": "until", "pred": "(rexel-elate-has \"^a4=0$\")"},
+
+    {"group": "refuse", "comment": "a user-error refuses the call with its message, another error fails it and is shown in Emacs"},
+    {"eval": "(rexel-elate-clear-messages)"},
+    {"eval": "(rexel-elate-do \"emacs.elate-refuse\" \"a5\")"},
+    {"wait": "until", "pred": "(and (rexel-elate-has \"Not now r42\") (rexel-elate-has \"^a5=1$\"))"},
+    {"eval": "(rexel-elate-do \"emacs.elate-fail\" \"a6\")"},
+    {"wait": "until", "pred": "(and (rexel-elate-has \"Broke f42\") (rexel-elate-has \"^a6=1$\"))"},
+    {"assert": {"eval": "(rexel-elate-messages-p \"rexel: action emacs.elate-fail: Broke f42\")"}},
+    {"assert": {"eval": "(not (rexel-elate-messages-p \"Not now\"))"}},
+
+    {"group": "prompt", "comment": "an action can prompt; its answer is the value, and a quit refuses the call"},
+    {"eval": "(rexel-elate-do \"emacs.elate-ask\" \"a7\")"},
+    {"wait": "prompt"},
+    {"assert": {"eval": "(rexel-elate-asks-p \"Elate asks; answer\")"}},
+    {"keys": "y", "delivery": "events"},
+    {"wait": "until", "pred": "(and (rexel-elate-has \"yes-42\") (rexel-elate-has \"^a7=0$\"))"},
+    {"eval": "(rexel-elate-do \"emacs.elate-ask\" \"a8\")"},
+    {"wait": "prompt"},
+    {"keys": "C-g", "delivery": "events"},
+    {"wait": "until", "pred": "(and (rexel-elate-has \"Quit in Emacs\") (rexel-elate-has \"^a8=1$\"))"},
+
+    {"group": "remove", "comment": "an action removed is refused by the server, and the others stay"},
+    {"eval": "(rexel-remove-action \"emacs.elate-refuse\")"},
+    {"wait": "until", "pred": "(rexel-elate-declared-p)"},
+    {"eval": "(rexel-elate-do \"emacs.elate-refuse\" \"a9\")"},
+    {"wait": "until", "pred": "(and (rexel-elate-has \"does not offer .emacs.elate-refuse\") (rexel-elate-has \"^a9=1$\"))"},
+    {"eval": "(rexel-elate-do \"emacs.elate-echo text=c$((6*7))\" \"a10\")"},
+    {"wait": "until", "pred": "(and (rexel-elate-has \"echo-c42\") (rexel-elate-has \"^a10=0$\"))"},
+
+    {"group": "redial", "comment": "once a dropped connection is redialled, Emacs has its label and its actions"},
+    {"eval": "(rexel-elate-clear-messages)"},
+    {"eval": "(rexel-elate-drop-connection 'control)"},
+    {"wait": "until", "pred": "(rexel-elate-messages-p \"rexel: \\\\(reconnected\\\\|re-attached as a new client\\\\) to\")"},
+    {"eval": "(rexel-elate-do \"emacs.elate-echo text=r$((6*7))\" \"r1\")"},
+    {"wait": "until", "pred": "(and (rexel-elate-has \"echo-r42\") (rexel-elate-has \"^r1=0$\"))"},
+
+    {"group": "cleanup"},
+    {"eval": "(rexel-elate-cleanup)"}
+  ]
+}

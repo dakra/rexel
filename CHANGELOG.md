@@ -26,6 +26,10 @@ All notable changes to this project will be documented in this file.
   `--extra-listen` for that address; see Windows in the README.  There
   `rexel-start-server` reports a server Emacs cannot connect to, and
   socket paths and `ssh://` addresses are left out.
+- `rexel-define-action` offers an action of Emacs to the clients of
+  the Rex servers, which `rex -C LABEL do ACTION` calls, and
+  `rexel-remove-action` withdraws it.  `rexel-client-label` is the label
+  the servers show for this Emacs.
 
 ### Changed
 - Requires Rex 1.0.0 or later, for its API revision 31.
