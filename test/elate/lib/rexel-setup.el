@@ -1286,7 +1286,7 @@ Its tunnel then has no owner, and no agent answers the terminals."
                            (label . "another client's agent"))
                          conn)))))
 
-;;; Actions and events
+;;; Actions, requests and events
 
 (defvar rexel-elate-action-call nil
   "The CALL of the newest call of the action emacs.elate-echo.")
@@ -1330,6 +1330,37 @@ It names this Emacs by its label unless CLIENT is `none'."
    (format "rex %sdo %s; echo %s=$?\n"
            (if (eq client 'none) "" (format "-C %s " rexel-client-label))
            action tag)))
+
+(defvar rexel-elate-replies nil
+  "The answers of `rexel-elate-request', each (NAME RESULT ERROR).")
+
+(defun rexel-elate-request (name target method &optional payload)
+  "Call METHOD with PAYLOAD on TARGET with `rexel-request', as the request NAME.
+`rexel-elate-reply' has its answer."
+  (setf (alist-get name rexel-elate-replies nil t) nil)
+  (rexel-request target method payload
+                 (lambda (result err)
+                   (setf (alist-get name rexel-elate-replies)
+                         (list result err))))
+  t)
+
+(defun rexel-elate-reply (name)
+  "Return (RESULT ERROR) of the request NAME, or nil while it is unanswered."
+  (alist-get name rexel-elate-replies))
+
+(defun rexel-elate-reply-code (name)
+  "Return the error code of the answer to the request NAME, or nil."
+  (alist-get 'code (cadr (rexel-elate-reply name))))
+
+(defun rexel-elate-create-elsewhere (suffix)
+  "As another client, create a session labelled with SUFFIX and return its ID.
+This Emacs is not attached to it."
+  (rexel-elate--control
+   (lambda (conn)
+     (alist-get 'session_id
+                (rexel-elate-call "session.create"
+                                  `((label . ,(concat rexel-elate-label suffix)))
+                                  conn)))))
 
 (defvar rexel-elate-events nil
   "The events `rexel-elate-note-event' got, each (TYPE NAME SESSION-ID HOST).")

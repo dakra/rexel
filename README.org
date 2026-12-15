@@ -795,14 +795,60 @@ of the blocks Rexel creates:
 (setq rexel-environment '("REX_CLIENT=emacs"))
 #+end_src
 
+** Requests to a server
+
+=(rexel-request TARGET METHOD PAYLOAD CALLBACK)= calls a method of Rex's
+control API on a server Emacs is connected to.  TARGET is a block buffer,
+for its server, or a server's label as =rexel-host= returns it, =nil=
+being this machine's server; for a block's server pass the buffer, as
+=rexel-host= is =nil= also for a buffer without a server.  =rex api
+list= lists the methods and =rex api describe METHOD= the arguments of
+one; PAYLOAD is an alist of them.
+
+#+begin_src emacs-lisp
+;; Rename the session of the current block.
+(rexel-request (current-buffer) "session.set_label"
+               `((session_id . ,(rexel-session-id))
+                 (label . "work")))
+
+;; The labels of the sessions on this machine's server.
+(rexel-request nil "session.list" nil
+               (lambda (result err)
+                 (message "%s"
+                          (if err
+                              (alist-get 'message err)
+                            (mapcar (lambda (session)
+                                      (alist-get 'label session))
+                                    (alist-get 'sessions result))))))
+#+end_src
+
+CALLBACK is called once with the result and the error, one of them
+=nil=: the answer as parsed JSON, or an alist with a =code= and a
+=message=.  Rexel answers itself with the code =closed= without a
+connection to the server, and when the connection is lost before the
+answer, which the server may still have acted on; it does not connect
+for a request.  Without CALLBACK an error is shown as a message.
+CALLBACK can be called before =rexel-request= returns, and else runs in
+the connection's process filter: it must not prompt or wait.
+
+A request can name a session Emacs is not attached to.  Rexel does not
+send the methods it calls itself, such as =session.attach= and
+=session.detach=, and answers them with =bad_request=.  Type into a
+block through its buffer and not with the terminal's =write= method:
+the server runs a block's writes in no order, so Rexel sends one at a
+time.
+
 ** Events
 
 The functions in =rexel-event-functions= are called with each event a
 server sends: TYPE, PAYLOAD, SESSION-ID and HOST, the server's label.
 The events are those of the sessions Emacs is attached to and of the
-server itself, for which SESSION-ID is =nil=.  A block's event has the
-type ="block_event"= and in PAYLOAD the =block_id=, a =name= and a
-=payload= of its own.  =rex events= prints the events as they come.
+server itself, for which SESSION-ID is =nil=.  Once =rexel-request= named
+another session, or a consult-rexel picker listed them, those of every
+other session come too, without the events of their blocks.  A block's
+event has the type ="block_event"= and in PAYLOAD the =block_id=, a
+=name= and a =payload= of its own.  =rex events= prints the events as they
+come.
 
 #+begin_src emacs-lisp
 (add-hook 'rexel-event-functions

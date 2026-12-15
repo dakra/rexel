@@ -42,8 +42,9 @@
 ;; visits a file in Emacs, as `rexel-open-urls' allows.
 ;;
 ;; For other packages: `rexel-define-action' offers an action that Rex's
-;; clients call, as "rex -C LABEL do ACTION" does, and
-;; `rexel-event-functions' run for the events a server sends.
+;; clients call, as "rex -C LABEL do ACTION" does, `rexel-request' calls
+;; a method of Rex's control API, and `rexel-event-functions' run for
+;; the events a server sends.
 ;;
 ;; Both connections are WebSockets, on a server's Unix socket or on its
 ;; network address, such as the one Rex's built-in Tailscale gives it.
@@ -243,7 +244,7 @@ nil for an event of the server itself, and the server's label as
 `rexel-host' returns it.  A block's event has the type \"block_event\"
 and in PAYLOAD the `block_id', the `name', such as \"bell\", and a
 `payload' of its own.  The server sends the events of the sessions
-Emacs is attached to.
+Emacs is attached to, and see `rexel-request' for those of the others.
 
 The functions run before rexel acts on the event, so the buffer of a
 block that closed is still there.  They run in the connection's process
@@ -333,11 +334,15 @@ BUSY has a session's ID once for each unanswered request of
 `rexel--busy-request' naming it.
 DECLARING is non-nil while a `client.keymap' that declares the actions
 is unanswered, and `again' once they changed since it was sent.
+ALL is t once the server answered a `session.attach_all', and until then
+the functions of `rexel--with-all-sessions' waiting for the answer.
+WAITING has the callback of each unanswered `rexel-request', in a list
+of its own.
 
 TRAMP is the TRAMP prefix of the remote directory the server was last
 used for, see `rexel--connect-directory'."
   ws endpoints endpoint untried forwarding failure host client-id token timer
-  delay attaching closing held moving busy tramp max-bytes declaring
+  delay attaching closing held moving busy tramp max-bytes declaring all waiting
   (next-id 0)
   (pending (make-hash-table :test #'equal))
   (sessions nil)
@@ -679,6 +684,10 @@ a connection that sends one."
   "Format a server ERR object."
   (format "%s (%s)" (alist-get 'message err) (alist-get 'code err)))
 
+(defun rexel--error-object (code message)
+  "Return an error object like a server's, with CODE and MESSAGE."
+  `((code . ,code) (message . ,message)))
+
 (defun rexel--request (conn method payload &optional callback)
   "Call METHOD with PAYLOAD on CONN.
 CALLBACK receives the result and the error object, one of them nil.
@@ -720,6 +729,27 @@ An error is shown as a message, unless it says that the session is gone."
      (cond ((null err) (funcall callback result))
            ((equal (alist-get 'code err) "session_not_found"))
            (t (message "rexel: %s: %s" method (rexel--error-string err)))))))
+
+(defun rexel--with-all-sessions (conn function)
+  "Call FUNCTION once CONN's requests may name any session of its server.
+FUNCTION gets nil, or the error of the `session.attach_all' that asks
+for it.  From then on the server also sends the events of the sessions
+CONN is not attached to, but for those of their blocks."
+  (pcase (rexel--conn-all conn)
+    ('t (funcall function nil))
+    ('nil
+     (let ((answered (lambda (_result err)
+                       (let ((waiting (reverse (rexel--conn-all conn))))
+                         (setf (rexel--conn-all conn) (null err))
+                         (dolist (function waiting)
+                           (funcall function err))))))
+       (setf (rexel--conn-all conn) (list function))
+       (condition-case err
+           (rexel--request conn "session.attach_all"
+                           '((event_scope . "session")) answered)
+         (error (funcall answered nil (rexel--error-object
+                                       "closed" (error-message-string err)))))))
+    (_ (push function (rexel--conn-all conn)))))
 
 (defun rexel--connect (host callback)
   "Call CALLBACK with a ready connection to HOST, opening one if needed.
@@ -928,9 +958,9 @@ Return non-nil if there were any."
 (defun rexel--on-control-close (conn)
   "Redial CONN if sessions are attached to it, else forget it.
 Uploads fail either way, and so do downloads still waiting for their
-ticket.  Block streams run on their own connections and stay up while
-CONN redials; without sessions they end, and the buffers stay for
-reading until `rexel-attach' reuses them."
+ticket and the requests of `rexel-request'.  Block streams run on their
+own connections and stay up while CONN redials; without sessions they
+end, and the buffers stay for reading until `rexel-attach' reuses them."
   (pcase-dolist (`(,_sid . ,timer) (rexel--conn-refresh-timers conn))
     (cancel-timer timer))
   (setf (rexel--conn-refresh-timers conn) nil
@@ -938,7 +968,8 @@ reading until `rexel-attach' reuses them."
         (rexel--conn-closing conn) nil
         (rexel--conn-held conn) nil
         (rexel--conn-busy conn) nil
-        (rexel--conn-declaring conn) nil)
+        (rexel--conn-declaring conn) nil
+        (rexel--conn-all conn) nil)
   ;; The answer of a move went with the connection.  The view of whichever
   ;; session has a block streams its closed buffer again.
   (pcase-dolist (`(,bid . ,target) (cl-shiftf (rexel--conn-moving conn) nil))
@@ -946,6 +977,10 @@ reading until `rexel-attach' reuses them."
       (setf (buffer-local-value 'rexel--session-id buf) target)))
   (clrhash (rexel--conn-pending conn))
   (rexel--fail-transfers conn)
+  (dolist (cell (copy-sequence (rexel--conn-waiting conn)))
+    (rexel--answer-request
+     conn cell nil
+     (rexel--error-object "closed" "The connection to the Rex server closed")))
   (if (rexel--conn-sessions conn)
       (progn
         (setf (rexel--conn-revisions conn) nil)
@@ -3132,6 +3167,90 @@ most recently selected."
   (and block-id
        (seq-find (lambda (buffer) (equal (rexel-block-id buffer) block-id))
                  (buffer-list))))
+
+(defconst rexel--own-methods
+  '("session.attach" "session.attach_all" "session.bootstrap" "session.detach"
+    "client.keymap" "client.set_label")
+  "Methods `rexel-request' does not send.
+They change what rexel keeps track of: the sessions a connection is
+attached to, and the actions and the label it declared.")
+
+(defun rexel--answer-request (conn cell result err)
+  "Call the callback in CELL with RESULT and ERR, unless it was called.
+CELL is a request of `rexel-request' waiting on CONN.  An error in the
+callback is shown as a message."
+  (when (memq cell (rexel--conn-waiting conn))
+    (setf (rexel--conn-waiting conn) (delq cell (rexel--conn-waiting conn)))
+    (condition-case failure
+        (funcall (car cell) result err)
+      (error (message "rexel: %s" (error-message-string failure))))))
+
+(defun rexel-request (target method &optional payload callback)
+  "Call METHOD of Rex's control API with PAYLOAD on the server TARGET.
+TARGET is a block buffer, for its server, or a server's label as
+`rexel-host' returns it, nil being this machine's server; for a block's
+server pass the buffer, as `rexel-host' is nil also for a buffer without
+a server.  PAYLOAD is an alist `json-serialize' encodes, or nil.
+\"rex api list\" lists the methods and \"rex api describe METHOD\" the
+arguments of one.
+
+CALLBACK is called once with RESULT and ERROR, one of them nil.  RESULT
+is the answer as parsed JSON: an object is an alist with symbol keys, an
+array a vector, and null and false are nil.  ERROR is an alist with a
+`code' and a `message'.  rexel answers itself with the code \"closed\"
+without a connection to the server, and when the connection is lost
+before the answer, which the server may still have acted on.  It
+answers with \"bad_request\" for a request it does not send: one over the
+server's message limit, with a PAYLOAD that is no JSON, or of a method
+rexel calls itself, such as `session.attach'.  Without CALLBACK an error
+is shown as a message.  CALLBACK can be called before this function
+returns, and else runs in the connection's process filter or sentinel:
+it must not prompt or wait.
+
+A request can name a session Emacs is not attached to.  For the first
+such request on a connection rexel sends `session.attach_all', and
+`rexel-event-functions' then get the events of every session of the
+server, but for those of their blocks."
+  (let* ((conn (if (bufferp target)
+                   (rexel--buffer-value 'rexel--conn target)
+                 (seq-find (lambda (conn) (equal target (rexel--conn-host conn)))
+                           rexel--conns)))
+         (sid (alist-get 'session_id payload))
+         (cell (list (or callback
+                         (lambda (_result err)
+                           (when err
+                             (message "rexel: %s: %s" method
+                                      (rexel--error-string err)))))))
+         (answer (lambda (result err)
+                   (rexel--answer-request conn cell result err)))
+         (send (lambda (err)
+                 (if err
+                     (funcall answer nil err)
+                   (condition-case failure
+                       (rexel--request conn method payload answer)
+                     (error
+                      ;; A write given up closed the connection, which
+                      ;; answered the request.
+                      (funcall answer nil
+                               (rexel--error-object
+                                (if (rexel--ready-p conn) "bad_request" "closed")
+                                (error-message-string failure)))))))))
+    (cond
+     ((not (rexel--ready-p conn))
+      (funcall (car cell) nil
+               (rexel--error-object "closed" "No connection to the Rex server")))
+     ((member method rexel--own-methods)
+      (funcall (car cell) nil
+               (rexel--error-object "bad_request"
+                                   (format "rexel calls %s itself" method))))
+     (t
+      (push cell (rexel--conn-waiting conn))
+      ;; A session attached again after a redial is refused until the
+      ;; server answered.
+      (if (and sid (or (not (assoc sid (rexel--conn-sessions conn)))
+                       (member sid (rexel--conn-attaching conn))))
+          (rexel--with-all-sessions conn send)
+        (funcall send nil))))))
 
 
 ;;; Commands

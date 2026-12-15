@@ -4903,6 +4903,182 @@ action's function runs at once."
     (should (equal '((code . "internal") (message . "Too large"))
                    (cdr (rexel-test--reply sent))))))
 
+;;; Requests
+
+(ert-deftest rexel-test-request ()
+  "A request goes to the server of a buffer or a label, and is answered once."
+  (rexel-test--with-block-buffer sent buf
+    (let* ((conn rexel--conn)
+           (other (rexel--make-conn :host "studio" :client-id t))
+           (rexel--conns (list other conn))
+           (answers nil)
+           (callback (lambda (result err) (push (list result err) answers))))
+      (dolist (target (list buf nil))
+        (setq sent nil answers nil)
+        (rexel-request target "server.status" nil callback)
+        (should (equal "server.status" (alist-get 'method (car sent))))
+        (should-not (assq 'payload (car sent)))
+        (should (= 1 (length (rexel--conn-waiting conn))))
+        (rexel-test--respond conn (car sent) '((sessions . 2)))
+        (should (equal '((((sessions . 2)) nil)) answers))
+        (should-not (rexel--conn-waiting conn)))
+      ;; A session the connection is attached to needs nothing more.
+      (rexel-request buf "session.zoom_block" '((session_id . "k")) callback)
+      (should (equal "session.zoom_block" (alist-get 'method (car sent))))
+      (should (equal '((session_id . "k")) (alist-get 'payload (car sent))))
+      ;; Without a callback an error is shown.
+      (let ((messages nil))
+        (rexel-request "studio" "session.list")
+        (should (= 1 (length (rexel--conn-waiting other))))
+        (cl-letf (((symbol-function 'message)
+                   (lambda (format &rest args)
+                     (push (apply #'format format args) messages))))
+          (rexel-test--respond other (car sent) nil
+                               '((code . "internal") (message . "Broken")))
+          (rexel-request "studio" "session.list")
+          (rexel-test--respond other (car sent) '((sessions . []))))
+        (should (equal '("rexel: session.list: Broken (internal)") messages))))))
+
+(ert-deftest rexel-test-request-not-sent ()
+  "A request that is not sent is answered at once."
+  (rexel-test--with-block-buffer sent buf
+    (let* ((conn rexel--conn)
+           (rexel--conns (list conn))
+           (answers nil)
+           (callback (lambda (result err)
+                       (should-not result)
+                       (push (alist-get 'code err) answers))))
+      ;; A method rexel calls itself.
+      (rexel-request buf "session.detach" '((session_id . "k")) callback)
+      (should (equal '("bad_request") answers))
+      ;; No connection to that server, or none that is welcomed.
+      (rexel-request "nowhere" "session.list" nil callback)
+      (with-temp-buffer
+        (setq rexel--conn nil)
+        (rexel-request (current-buffer) "session.list" nil callback))
+      (setf (rexel--conn-client-id conn) nil)
+      (rexel-request buf "session.list" nil callback)
+      (should (equal '("closed" "closed" "closed" "bad_request") answers))
+      (should-not sent)
+      (should-not (rexel--conn-waiting conn))
+      ;; A message that cannot be sent.
+      (setf (rexel--conn-client-id conn) t)
+      (cl-letf (((symbol-function 'rexel--send)
+                 (lambda (&rest _) (error "Too large"))))
+        (rexel-request buf "session.list" nil
+                       (lambda (_result err) (push err answers))))
+      (should (equal '((code . "bad_request") (message . "Too large"))
+                     (car answers)))
+      (should-not (rexel--conn-waiting conn))
+      (should (hash-table-empty-p (rexel--conn-pending conn)))
+      ;; The answer to a request of the server is the caller's to send.
+      (rexel-request buf "client.reply" '((call_id . "7") (result . :null))
+                     callback)
+      (should (equal "client.reply" (alist-get 'method (car sent)))))))
+
+(ert-deftest rexel-test-request-answered-once ()
+  "A write that is given up closes the connection, which answers the request."
+  (dolist (payload '(nil ((session_id . "other"))))
+    (rexel-test--with-block-buffer _sent buf
+      (let* ((conn rexel--conn)
+             (rexel--conns (list conn))
+             (answers nil)
+             (callback (lambda (_result err)
+                         (push (alist-get 'code err) answers))))
+        (cl-letf (((symbol-function 'rexel--send)
+                   (lambda (&rest _)
+                     (rexel--on-control-close conn)
+                     (error "Given up")))
+                  ((symbol-function 'rexel--reconnect) #'ignore)
+                  ((symbol-function 'message) #'ignore))
+          (rexel-request buf "session.view" payload callback))
+        (should (equal '("closed") answers))
+        (should-not (rexel--conn-waiting conn))
+        (should-not (rexel--conn-all conn))
+        (should (hash-table-empty-p (rexel--conn-pending conn)))))))
+
+(ert-deftest rexel-test-request-callback-error ()
+  "An error in a callback keeps no other request from its answer."
+  (rexel-test--with-block-buffer sent buf
+    (let* ((conn rexel--conn)
+           (rexel--conns (list conn))
+           (answers nil)
+           (messages nil))
+      (rexel-request buf "session.view" '((session_id . "other"))
+                     (lambda (&rest _) (error "Broke")))
+      (rexel-request buf "session.view" '((session_id . "other"))
+                     (lambda (_result err) (push (alist-get 'code err) answers)))
+      (cl-letf (((symbol-function 'message)
+                 (lambda (format &rest args)
+                   (push (apply #'format format args) messages))))
+        (rexel-test--respond conn (car sent) nil '((code . "internal"))))
+      (should (equal '("internal") answers))
+      (should (equal '("rexel: Broke") messages))
+      (should-not (rexel--conn-waiting conn)))))
+
+(ert-deftest rexel-test-request-in-unattached-session ()
+  "A request about a session not attached waits for a `session.attach_all'."
+  (rexel-test--with-block-buffer sent buf
+    (let* ((conn rexel--conn)
+           (rexel--conns (list conn))
+           (answers nil)
+           (callback (lambda (result err) (push (or err result) answers)))
+           (payload '((session_id . "other") (label . "x"))))
+      (rexel-request buf "session.set_label" payload callback)
+      (rexel-request buf "session.view" '((session_id . "other")) callback)
+      (should (= 1 (length sent)))
+      (should (equal "session.attach_all" (alist-get 'method (car sent))))
+      (should (equal '((event_scope . "session"))
+                     (alist-get 'payload (car sent))))
+      ;; Refused, both hear of it, and the next request asks again.
+      (rexel-test--respond conn (car sent) nil '((code . "internal")))
+      (should (equal '(((code . "internal")) ((code . "internal"))) answers))
+      (should (= 1 (length sent)))
+      (should-not (rexel--conn-waiting conn))
+      (setq answers nil)
+      (rexel-request buf "session.set_label" payload callback)
+      (rexel-request buf "session.view" '((session_id . "other")) callback)
+      (should (= 2 (rexel-test--count "session.attach_all" sent)))
+      (rexel-test--respond conn (car sent) '((sessions . [])))
+      (should (equal '("session.view" "session.set_label")
+                     (mapcar (lambda (object) (alist-get 'method object))
+                             (seq-take sent 2))))
+      (should (equal payload (alist-get 'payload (cadr sent))))
+      (rexel-test--respond conn (cadr sent) '((revision . 3)))
+      (should (equal '(((revision . 3))) answers))
+      ;; From then on the connection may name any session.
+      (rexel-request buf "session.view" '((session_id . "third")) callback)
+      (should (equal "session.view" (alist-get 'method (car sent))))
+      (should (= 2 (rexel-test--count "session.attach_all" sent)))
+      ;; A session attached again after a redial is refused until then.
+      (setf (rexel--conn-all conn) nil
+            (rexel--conn-attaching conn) (list "k"))
+      (rexel-request buf "session.view" '((session_id . "k")) callback)
+      (should (equal "session.attach_all" (alist-get 'method (car sent)))))))
+
+(ert-deftest rexel-test-request-answered-on-close ()
+  "A connection that closes answers the requests it had not answered."
+  (rexel-test--with-block-buffer sent buf
+    (let* ((conn rexel--conn)
+           (rexel--conns (list conn))
+           (answers nil)
+           (callback (lambda (_result err) (push (alist-get 'code err) answers))))
+      (rexel-request buf "session.list" nil (lambda (&rest _) (error "Broke")))
+      (rexel-request buf "session.list" nil callback)
+      (rexel-request buf "session.view" '((session_id . "other")) callback)
+      (should (= 3 (length (rexel--conn-waiting conn))))
+      (cl-letf (((symbol-function 'rexel--reconnect) #'ignore)
+                ((symbol-function 'message) #'ignore))
+        (rexel--on-control-close conn))
+      (should (equal '("closed" "closed") answers))
+      (should-not (rexel--conn-waiting conn))
+      (should-not (rexel--conn-all conn))
+      ;; A redialled connection asks for the sessions again.
+      (setf (rexel--conn-client-id conn) t)
+      (setq sent nil)
+      (rexel-request buf "session.view" '((session_id . "other")) callback)
+      (should (equal "session.attach_all" (alist-get 'method (car sent)))))))
+
 ;;; Events
 
 (ert-deftest rexel-test-event-functions ()
