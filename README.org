@@ -785,6 +785,16 @@ such a client and choose the arguments.  An action that evaluates code,
 runs a command or visits a file it is given hands this Emacs to those
 programs, also to the ones on another machine's server.
 
+With =REX_CLIENT= set to the label in a block's shell, =rex do= there
+needs no =-C=, and =rex open= asks this Emacs whichever client owns the
+block; both fail unless exactly one client has that label, so also
+while Emacs is away.  =rexel-environment= sets variables in the shells
+of the blocks Rexel creates:
+
+#+begin_src emacs-lisp
+(setq rexel-environment '("REX_CLIENT=emacs"))
+#+end_src
+
 * Customization
 
 | Option                                | Default                    | Meaning                                                      |
@@ -804,6 +814,7 @@ programs, also to the ones on another machine's server.
 | =rexel-port-forward-links=            | =t=                        | Open links to localhost through a forward                    |
 | =rexel-open-urls=                     | =ask=                      | What =rex open= in a block gets: =ask=, =t= or =nil=         |
 | =rexel-client-label=                  | =nil=                      | Label of this Emacs on the servers, for =rex -C LABEL=       |
+| =rexel-environment=                   | =nil=                      | Environment variables for the shells Rexel starts            |
 | =rexel-prefix-key=                    | ="C-c C-r"=                | Prefix for =rexel-prefix-map= in block buffers               |
 | =rexel-autostart-server=              | =t=                        | Start a missing server here or over ssh: =t=, =ask= or =nil= |
 | =rexel-program=                       | ="rex"=                    | The Rex command-line program                                 |

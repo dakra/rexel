@@ -223,6 +223,17 @@ opened later."
          (when (fboundp 'rexel--label-connections)
            (rexel--label-connections))))
 
+(defcustom rexel-environment nil
+  "Environment variables for the shells of the blocks rexel creates.
+A list of \"NAME=VALUE\" strings; a bare \"NAME\" removes a variable the
+shell would get from the server's environment.  Rex sets its own
+variables, such as TERM, after these.
+
+With \"REX_CLIENT=LABEL\", LABEL being `rexel-client-label', \"rex do\" and
+\"rex open\" in such a block ask this Emacs, whichever client owns the block,
+and fail unless exactly one client has that label."
+  :type '(repeat string))
+
 (defvar rexel-prefix-map)
 (defvar rexel-block-mode-map)
 
@@ -3349,9 +3360,22 @@ only from a connection attached to it, so CONN attaches for the time."
 
 (defun rexel--new-shell-layout (&optional cwd)
   "Return a layout object holding one shell block started in CWD.
-Without CWD the shell starts in the home directory."
-  `((block . ((flavor . ,rexel--shell-flavor)
-              ,@(when cwd `((options . ((cwd . ,cwd)))))))))
+Without CWD the shell starts in the home directory.  Its environment has
+the variables of `rexel-environment'."
+  (let ((options
+         `(,@(when cwd `((cwd . ,cwd)))
+           ,@(when rexel-environment
+               `((env
+                  . ,(mapcar
+                      (lambda (entry)
+                        (let ((end (string-search "=" entry)))
+                          (if end
+                              (cons (intern (substring entry 0 end))
+                                    (substring entry (1+ end)))
+                            (cons (intern entry) :null))))
+                      rexel-environment)))))))
+    `((block . ((flavor . ,rexel--shell-flavor)
+                ,@(when options `((options . ,options))))))))
 
 (defun rexel--shell-directory (conn)
   "Return `default-directory' as a directory on CONN's server, or nil.

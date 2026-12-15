@@ -4903,5 +4903,20 @@ action's function runs at once."
     (should (equal '((code . "internal") (message . "Too large"))
                    (cdr (rexel-test--reply sent))))))
 
+(ert-deftest rexel-test-environment ()
+  "A new shell gets the variables of `rexel-environment'."
+  (cl-flet ((options (cwd)
+              (alist-get 'options (alist-get 'block (rexel--new-shell-layout cwd)))))
+    (let ((rexel-environment nil))
+      (should-not (options nil))
+      (should (equal '((cwd . "/tmp")) (options "/tmp"))))
+    (let ((rexel-environment '("REX_CLIENT=emacs" "A=b=c" "EMPTY=" "GONE")))
+      (should (equal '((cwd . "/tmp")
+                       (env . ((REX_CLIENT . "emacs") (A . "b=c") (EMPTY . "")
+                               (GONE . :null))))
+                     (options "/tmp")))
+      (should (equal '(env) (mapcar #'car (options nil))))
+      (should (json-serialize (rexel--new-shell-layout nil))))))
+
 (provide 'rexel-test)
 ;;; rexel-test.el ends here

@@ -1323,11 +1323,13 @@ emacs.elate-fail signal, and emacs.elate-ask asks first."
   "Return non-nil when the server answered the newest declaration of actions."
   (not (rexel--conn-declaring (buffer-local-value 'rexel--conn (rexel-elate-block)))))
 
-(defun rexel-elate-do (action tag)
+(defun rexel-elate-do (action tag &optional client)
   "Type a command that calls ACTION, with its arguments, and prints TAG=STATUS.
-It names this Emacs by its label."
+It names this Emacs by its label unless CLIENT is `none'."
   (rexel-elate-send
-   (format "rex -C %s do %s; echo %s=$?\n" rexel-client-label action tag)))
+   (format "rex %sdo %s; echo %s=$?\n"
+           (if (eq client 'none) "" (format "-C %s " rexel-client-label))
+           action tag)))
 
 (provide 'rexel-setup)
 ;;; rexel-setup.el ends here
