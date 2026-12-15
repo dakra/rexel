@@ -29,6 +29,9 @@ All notable changes to this project will be documented in this file.
 
 ### Changed
 - Requires Rex 1.0.0 or later, for its API revision 31.
+- A message over the server's size limit, such as a paste of more than
+  a megabyte, is dropped with a message; sent, the server closed the
+  connection.
 
 ### Fixed
 - Emacs before version 31 used a whole CPU core for as long as a server

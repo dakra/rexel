@@ -4610,5 +4610,36 @@ calls ANSWER, a function."
                                    asked))
           (should (rexel-test--refused-p sent)))))))
 
+(ert-deftest rexel-test-send-checks-size ()
+  "A message over the server's limit is not sent."
+  (let ((conn (rexel--make-conn
+               :max-bytes 64
+               :ws (websocket-inner-create :conn nil :url "u"
+                                           :ready-state 'open)))
+        (written nil))
+    (cl-letf (((symbol-function 'rexel--watched-write)
+               (lambda (_process _on-stall _function size) (push size written))))
+      (rexel--send conn '((type . "request") (id . "1")))
+      (should (equal '(27) written))
+      (should (string-match-p
+               "over the Rex server limit of 64"
+               (cadr (should-error
+                      (rexel--send conn `((data . ,(make-string 64 ?x))))))))
+      ;; Counted in bytes.
+      (should-error (rexel--send conn `((data . ,(make-string 30 ?ä)))))
+      (should (= 1 (length written)))
+      ;; Before the welcome the limit is not known.
+      (setf (rexel--conn-max-bytes conn) nil)
+      (rexel--send conn `((data . ,(make-string 64 ?x))))
+      (should (= 2 (length written))))))
+
+(ert-deftest rexel-test-request-send-fails ()
+  "A request that cannot be sent signals and waits for no answer."
+  (rexel-test--with-fake-conn _sent
+    (cl-letf (((symbol-function 'rexel--send)
+               (lambda (&rest _) (error "Too large"))))
+      (should-error (rexel--request rexel--conn "session.list" nil #'ignore)))
+    (should (hash-table-empty-p (rexel--conn-pending rexel--conn)))))
+
 (provide 'rexel-test)
 ;;; rexel-test.el ends here

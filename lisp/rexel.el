@@ -260,7 +260,8 @@ cannot be reached.
 
 CLIENT-ID is the client's ID from the welcome, or t if it had none, and
 nil unless the connection is open and welcomed.
-TOKEN is the reconnect token of the latest welcome.
+TOKEN is the reconnect token of the latest welcome, and MAX-BYTES the
+size of the largest message the server takes, also from it.
 ON-READY are the callbacks to call with the connection at its next welcome.
 
 DELAY is non-nil from the loss of the connection until the next
@@ -290,7 +291,7 @@ BUSY has a session's ID once for each unanswered request of
 TRAMP is the TRAMP prefix of the remote directory the server was last
 used for, see `rexel--connect-directory'."
   ws endpoints endpoint untried forwarding failure host client-id token timer
-  delay attaching closing held moving busy tramp
+  delay attaching closing held moving busy tramp max-bytes
   (next-id 0)
   (pending (make-hash-table :test #'equal))
   (sessions nil)
@@ -615,9 +616,15 @@ connection is watched itself, and a ping would only queue behind it."
     (message "rexel: %s callback on %s: %S" type (websocket-url ws) err)))
 
 (defun rexel--send (conn object)
-  "Send OBJECT as one JSON text message on CONN."
+  "Send OBJECT as one JSON text message on CONN.
+Signal an error for a message over the server's limit: the server closes
+a connection that sends one."
   (let ((ws (rexel--conn-ws conn))
-        (text (json-serialize object)))
+        (text (json-serialize object))
+        (max (rexel--conn-max-bytes conn)))
+    (when (and max (> (string-bytes text) max))
+      (error "A message of %d bytes is over the Rex server limit of %d"
+             (string-bytes text) max))
     (rexel--watched-write (websocket-conn ws) nil
                           (lambda () (websocket-send-text ws text))
                           (string-bytes text))))
@@ -629,15 +636,22 @@ connection is watched itself, and a ping would only queue behind it."
 (defun rexel--request (conn method payload &optional callback)
   "Call METHOD with PAYLOAD on CONN.
 CALLBACK receives the result and the error object, one of them nil.
-Without CALLBACK an error is shown as a message."
-  (let ((id (number-to-string (cl-incf (rexel--conn-next-id conn)))))
+Without CALLBACK an error is shown as a message.  A request that cannot
+be sent signals an error and gets no answer."
+  (let ((id (number-to-string (cl-incf (rexel--conn-next-id conn))))
+        (sent nil))
     (puthash id (or callback
                     (lambda (_result err)
                       (when err
                         (message "rexel: %s: %s" method (rexel--error-string err)))))
              (rexel--conn-pending conn))
-    (rexel--send conn `((type . "request") (id . ,id) (method . ,method)
-                        ,@(when payload `((payload . ,payload)))))))
+    (unwind-protect
+        (progn
+          (rexel--send conn `((type . "request") (id . ,id) (method . ,method)
+                              ,@(when payload `((payload . ,payload)))))
+          (setq sent t))
+      (unless sent
+        (remhash id (rexel--conn-pending conn))))))
 
 (defun rexel--busy-request (conn sid method payload callback)
   "Call METHOD with PAYLOAD on CONN as `rexel--request' does.
@@ -829,7 +843,9 @@ Return non-nil if there were any."
              (let ((client (alist-get 'client msg)))
                (setf (rexel--conn-client-id conn) (or (alist-get 'id client) t)
                      (rexel--conn-token conn) (alist-get 'reconnect_token client)
-                     (rexel--conn-failure conn) nil)
+                     (rexel--conn-failure conn) nil
+                     (rexel--conn-max-bytes conn)
+                     (alist-get 'max_message_bytes (alist-get 'limits msg)))
                ;; Stop the forwards of the endpoints that did not answer,
                ;; unless another connection uses them.
                (rexel--stop-ssh
