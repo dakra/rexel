@@ -5079,6 +5079,50 @@ action's function runs at once."
       (rexel-request buf "session.view" '((session_id . "other")) callback)
       (should (equal "session.attach_all" (alist-get 'method (car sent)))))))
 
+;;; Showing a block
+
+(ert-deftest rexel-test-show-block ()
+  "A block is shown from its buffer, or once its session is attached."
+  (rexel-test--with-block-buffer sent buf
+    (let* ((conn rexel--conn)
+           (rexel--conns (list (rexel--make-conn :host "studio") conn))
+           (shown nil)
+           (messages nil))
+      (cl-letf (((symbol-function 'rexel--ensure-block-buffer)
+                 (lambda (conn _sid bid)
+                   (puthash bid buf (rexel--conn-blocks conn))))
+                ((symbol-function 'ghostel-ensure-module) #'ignore)
+                ((symbol-function 'pop-to-buffer)
+                 (lambda (buffer action) (push (list buffer action) shown) buffer))
+                ((symbol-function 'message)
+                 (lambda (&rest args) (push (apply #'format args) messages))))
+        ;; The value is nil, as an action has to answer with JSON.
+        (should-not (rexel-show-block nil "k" "block:00000k"))
+        (should (equal `((,buf ,rexel--same-window)) shown))
+        (should-not sent)
+        ;; In a session not attached.
+        (setq shown nil)
+        (should-not (rexel-show-block nil "other" "block:00000o"))
+        (should-not shown)
+        (should (equal "session.attach" (alist-get 'method (car sent))))
+        (should (equal '((session_id . "other")) (alist-get 'payload (car sent))))
+        (rexel-test--respond conn (car sent)
+                             `((view . ,(rexel-test--view "block:00000o"))))
+        (should (equal `((,buf ,rexel--same-window)) shown))
+        (should-not messages)
+        ;; A block the session no longer has.
+        (setq shown nil)
+        (rexel-show-block nil "third" "block:gone")
+        (rexel-test--respond conn (car sent)
+                             `((view . ,(rexel-test--view "block:00000t"))))
+        (should-not shown)
+        (should (equal '("rexel: the Rex block is gone") messages))
+        ;; A server that is not connected, and one that is not known.
+        (should-error (rexel-show-block "studio" "k" "block:00000k")
+                      :type 'user-error)
+        (should-error (rexel-show-block "nowhere" "k" "block:00000k")
+                      :type 'user-error)))))
+
 ;;; Events
 
 (ert-deftest rexel-test-event-functions ()

@@ -43,8 +43,8 @@
 ;;
 ;; For other packages: `rexel-define-action' offers an action that Rex's
 ;; clients call, as "rex -C LABEL do ACTION" does, `rexel-request' calls
-;; a method of Rex's control API, and `rexel-event-functions' run for
-;; the events a server sends.
+;; a method of Rex's control API, `rexel-show-block' shows a block by its
+;; ID, and `rexel-event-functions' run for the events a server sends.
 ;;
 ;; Both connections are WebSockets, on a server's Unix socket or on its
 ;; network address, such as the one Rex's built-in Tailscale gives it.
@@ -1396,6 +1396,15 @@ ACTION is the `display-buffer' action to show it with."
   (let ((buf (gethash bid (rexel--conn-blocks conn))))
     (when (buffer-live-p buf)
       (pop-to-buffer buf action))))
+
+(defun rexel--show-block (conn sid bid &optional action)
+  "Show block BID of session SID on CONN, attaching to the session if needed.
+ACTION is the `display-buffer' action to show it with."
+  (rexel--with-session
+   conn sid
+   (lambda (_view)
+     (unless (rexel--pop-to-block conn bid action)
+       (message "rexel: the Rex block is gone")))))
 
 (defun rexel--tab-layout (tab)
   "Return the layout of TAB's tiled blocks, or nil.
@@ -3168,6 +3177,26 @@ most recently selected."
        (seq-find (lambda (buffer) (equal (rexel-block-id buffer) block-id))
                  (buffer-list))))
 
+(defun rexel-show-block (host session-id block-id)
+  "Show block BLOCK-ID of session SESSION-ID on the server HOST.
+HOST is the server's label as `rexel-host' returns it, nil being this
+machine's server.  Signal a `user-error' without a connection to it.
+
+The block is shown in the selected window.  When it has no buffer, Emacs
+attaches to its session unless it is attached, and shows the block once
+the server answered.  A message says when it cannot: the session or the
+block is gone, or the session is still being attached again after the
+connection was lost.  Return nil."
+  (let ((conn (seq-find (lambda (conn) (equal host (rexel--conn-host conn)))
+                        (rexel--ready-conns))))
+    (unless conn
+      (user-error "No connection to the Rex server %s" (or host "of this machine")))
+    (unless (rexel--pop-to-block conn block-id rexel--same-window)
+      (ghostel-ensure-module)
+      (rexel--show-block conn session-id block-id rexel--same-window))
+    ;; The value of an action that ends with this call must be JSON.
+    nil))
+
 (defconst rexel--own-methods
   '("session.attach" "session.attach_all" "session.bootstrap" "session.detach"
     "client.keymap" "client.set_label")
@@ -4054,11 +4083,7 @@ block's, and each call reopens the one closed before on that server."
          (let ((bid (alist-get 'block_id result)))
            (setf (rexel--conn-held conn)
                  (assoc-delete-all bid (rexel--conn-held conn)))
-           (rexel--with-session
-            conn (alist-get 'session_id result)
-            (lambda (_view)
-              (unless (rexel--pop-to-block conn bid)
-                (message "rexel: the Rex block is gone")))))))))))
+           (rexel--show-block conn (alist-get 'session_id result) bid))))))))
 
 
 ;;; Block mode

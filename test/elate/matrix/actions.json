@@ -1,6 +1,6 @@
 {
   "name": "actions",
-  "comment": "What other packages get from rexel: an action defined in Emacs that rex do calls, with its answer, its refusals and its prompt, next to rex open; rexel-request on the sessions Emacs is attached to and on the others; rexel-event-functions; and rexel-environment in the blocks rexel creates.",
+  "comment": "What other packages get from rexel: an action defined in Emacs that rex do calls, with its answer, its refusals and its prompt, next to rex open; rexel-request on the sessions Emacs is attached to and on the others; rexel-show-block; rexel-event-functions; and rexel-environment in the blocks rexel creates.",
   "params": {"host": "unix"},
   "variants": {
     "local": {"host": "local"},
@@ -135,6 +135,28 @@
     {"eval": "(rexel-elate-request 'back (rexel-elate-block) \"session.view\" `((session_id . ,a-other)))"},
     {"wait": "until", "pred": "(rexel-elate-reply 'back)"},
     {"assert": {"eval": "(equal (concat rexel-elate-label \"-again\") (alist-get 'label (car (rexel-elate-reply 'back))))"}},
+
+    {"group": "show-block", "comment": "rexel-show-block attaches to the session of a block that has no buffer and shows that block, not the focused one; an action can end with it"},
+    {"eval": "(dolist (name '(tab1 tab2)) (rexel-elate-request name (rexel-elate-block) \"session.new_window\" `((session_id . ,a-other) (layout . ,(rexel--new-shell-layout)))))"},
+    {"wait": "until", "pred": "(and (rexel-elate-reply 'tab1) (rexel-elate-reply 'tab2))"},
+    {"eval": "(rexel-elate-request 'tabs (rexel-elate-block) \"session.view\" `((session_id . ,a-other)))"},
+    {"wait": "until", "pred": "(rexel-elate-reply 'tabs)"},
+    {"eval": "(setq a-host (rexel-host a-first) a-target (seq-find (lambda (bid) (not (equal bid (rexel--view-focused-block (car (rexel-elate-reply 'tabs)))))) (mapcar (lambda (name) (seq-first (alist-get 'block_ids (car (rexel-elate-reply name))))) '(tab1 tab2))))"},
+    {"assert": {"eval": "(and a-target (not (rexel-block-buffer a-target)))"}},
+    {"eval": "(progn (setq a-windows (window-list)) (rexel-show-block a-host a-other a-target))"},
+    {"wait": "until", "pred": "(and (equal a-target (rexel-block-id (window-buffer))) (rexel-elate-live-p))"},
+    {"assert": {"eval": "(and (equal a-windows (window-list)) (= 1 (rexel-elate-client-count a-other)))"}, "comment": "in the selected window, the others as they were"},
+    {"eval": "(rexel-elate-shell)"},
+    {"wait": "until", "pred": "(rexel-elate-prompt-p)"},
+    {"eval": "(rexel-define-action \"emacs.elate-show\" (lambda (&rest _) (rexel-show-block a-host a-sid (rexel-block-id a-first))))"},
+    {"wait": "until", "pred": "(rexel-elate-declared-p)"},
+    {"eval": "(rexel-elate-do \"emacs.elate-show\" \"s1\")"},
+    {"wait": "until", "pred": "(and (eq a-first (window-buffer)) (rexel-elate-has \"^s1=0$\" (rexel-block-buffer a-target)))"},
+    {"eval": "(progn (rexel-elate-clear-messages) (rexel-show-block a-host a-other \"block:gone\"))"},
+    {"wait": "until", "pred": "(rexel-elate-messages-p \"rexel: the Rex block is gone\")"},
+    {"eval": "(rexel-show-block a-host \"session:00000000-0000-0000-0000-000000000000\" \"block:gone\")"},
+    {"wait": "until", "pred": "(rexel-elate-messages-p \"rexel: session.attach: \")"},
+    {"assert": {"eval": "(and (eq a-first (window-buffer)) (equal a-windows (window-list)))"}},
 
     {"group": "cleanup"},
     {"eval": "(rexel-elate-cleanup)"}
