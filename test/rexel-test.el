@@ -1609,6 +1609,26 @@ of the buffer it was asked from, even when the connection opens later."
 
 ;; Program status
 
+(ert-deftest rexel-test-status-removed ()
+  "The records the server removed go, and no others.
+Those removed by the terminal's output are left to ghostel."
+  (rexel-test--with-fake-conn _sent
+    (puthash "b" (current-buffer) (rexel--conn-blocks rexel--conn))
+    (cl-flet ((removed (reason &rest ids)
+                (rexel--on-block-event
+                 rexel--conn
+                 `((block_id . "b") (creator_name . ,rexel--terminal-creator)
+                   (name . "program_status_removed")
+                   (payload . ((ids . ,(vconcat ids)) (reason . ,reason)))))
+                (mapcar #'car ghostel-program-status)))
+      (dolist (id '("" "build" "test"))
+        (ghostel--osc-program-status "working" id nil nil nil nil nil))
+      (dolist (reason '("clear" "reset" "prompt"))
+        (should (equal '("test" "build" "") (removed reason "" "build"))))
+      (should (equal '("test") (removed "foreground" "" "build")))
+      (should (equal '("test") (removed "foreground" "gone")))
+      (should-not (removed "evicted" "test")))))
+
 (ert-deftest rexel-test-status-replaced-without-notifying ()
   "The server's records replace the buffer's, newest first, and notify nothing.
 Reports notify."
@@ -1627,6 +1647,7 @@ Reports notify."
         (rexel-test--respond
          rexel--conn (car sent)
          '((records . [((state . "blocked") (kind . "permission") (app . "claude")
+                        (effective_app . "claude")
                         (title . "Edit file") (msg . "Allow?")
                         (updated_at . "2026-11-12T15:03:42.100000+01:00"))
                        ((id . "a") (state . "done")
@@ -1643,6 +1664,69 @@ Reports notify."
         (should-not notified)
         (ghostel--osc-program-status "error" "b" nil nil nil nil nil)
         (should notified)))))
+
+(ert-deftest rexel-test-status-pruned-after-redial ()
+  "A redial drops the records the server has no more and leaves the others."
+  (rexel-test--with-fake-conn sent
+    (let ((conn rexel--conn)
+          (ghostel-status-auto-acknowledge nil))
+      (setf (rexel--conn-sessions conn) '(("s" . "work")))
+      (setq rexel--data-state 'live)
+      (ghostel--osc-program-status "working" "build" nil nil nil nil nil)
+      (ghostel--osc-program-status "done" nil nil nil "claude" nil nil)
+      (ghostel-status-acknowledge)
+      (cl-letf (((symbol-function 'rexel--session-buffers)
+                 (let ((buffer (current-buffer))) (lambda (_sid) (list buffer))))
+                ((symbol-function 'rexel--apply-view) #'ignore)
+                ((symbol-function 'rexel--sync-theme) #'ignore)
+                ((symbol-function 'rexel--sync-size) #'ignore))
+        (rexel--reattach conn)
+        (rexel-test--respond conn (car sent) '((view))))
+      (rexel-test--respond
+       conn (rexel-test--find "com.superlogical.terminal.program_status" sent)
+       '((records . [((state . "done") (app . "claude") (effective_app . "claude"))])))
+      (should (equal '(("" :state idle :app "claude")) ghostel-program-status)))))
+
+(ert-deftest rexel-test-status-pruned-after-resume ()
+  "A stream that resumes drops the records the server has no more."
+  (rexel-test--with-fake-conn sent
+    (ghostel--osc-program-status "working" nil nil nil nil nil nil)
+    (setq rexel--data-state 'welcome
+          rexel--stream (rexel--make-stream :resume 'live))
+    (rexel--on-welcome (rexel-test--welcome (make-string 16 ?t)))
+    (rexel-test--respond
+     rexel--conn (rexel-test--find "com.superlogical.terminal.program_status" sent)
+     '((records . [])))
+    (should-not ghostel-program-status)))
+
+(ert-deftest rexel-test-status-prune-keeps-reporting ()
+  "Without a record to drop, a program that reports its status still does."
+  (rexel-test--with-fake-conn sent
+    (setq rexel--data-state 'live)
+    (ghostel--osc-program-status "working" "build" nil nil nil nil nil)
+    (ghostel--osc-program-status "clear" "build" nil nil nil nil nil)
+    (rexel--fetch-status 'prune)
+    (rexel-test--respond rexel--conn (car sent) '((records . [])))
+    (should (ghostel-status-reporting-p))))
+
+(ert-deftest rexel-test-status-prune-spares-progress ()
+  "The record of OSC 9;4 progress, which the server does not list, stays.
+A record left by a program that ended does not count as a report."
+  (let ((ghostel-status-auto-acknowledge nil))
+    (rexel-test--with-fake-conn sent
+      (setq rexel--data-state 'live)
+      (cl-flet ((prune (records)
+                  (rexel--fetch-status 'prune)
+                  (rexel-test--respond rexel--conn (car sent)
+                                       `((records . ,records)))))
+        (ghostel--osc-progress "error" nil)
+        (prune [])
+        (should (equal '(("" :state error)) ghostel-program-status))
+        (ghostel--osc-program-status "done" nil nil nil nil nil nil)
+        (ghostel-status--drop-running)
+        (prune [((state . "done"))])
+        (should (equal '(("" :state done)) ghostel-program-status))
+        (should-not (ghostel-status-reporting-p))))))
 
 (ert-deftest rexel-test-status-gone-block-is-quiet ()
   "An answer that the block or the method is gone shows no message."
@@ -4295,6 +4379,22 @@ passed on.  Return (PROMPTS . METHODS), the methods oldest first."
           (should (eq two (rexel-block-buffer "lookup:2")))
           (should-not (rexel-block-buffer "lookup:none"))
           (should-not (rexel-block-buffer nil)))))))
+
+(ert-deftest rexel-test-status-entry ()
+  "A server's status record becomes an entry ghostel can label."
+  (should (equal '("" :state blocked :kind question :progress nil
+                   :app "claude" :title "Plan" :msg "Proceed?")
+                 (rexel-status-entry
+                  '((state . "blocked") (kind . "question") (app . "claude")
+                    (effective_app . "claude") (title . "Plan")
+                    (msg . "Proceed?")))))
+  (let ((entry (rexel-status-entry
+                '((id . "build") (state . "working") (progress . 40)
+                  (effective_app . "claude")))))
+    (should (equal '("build" :state working :kind nil :progress 40
+                     :app "claude" :title nil :msg nil)
+                   entry))
+    (should (string-search "40" (ghostel-status-label (list entry))))))
 
 ;;; Opening URLs and files
 

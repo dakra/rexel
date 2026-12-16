@@ -5,7 +5,7 @@
 ;; Author: Daniel Kraus <daniel@kraus.my>
 ;; URL: https://github.com/dakra/rexel
 ;; Version: 0.7.0
-;; Package-Requires: ((emacs "28.1") (ghostel "0.66.0") (websocket "1.15"))
+;; Package-Requires: ((emacs "28.1") (ghostel "0.69.0") (websocket "1.15"))
 ;; SPDX-License-Identifier: GPL-3.0-or-later
 
 ;; This file is NOT part of GNU Emacs.
@@ -1787,6 +1787,8 @@ A block whose `data.connect' went with the connection is streamed again."
          (rexel--forward-close-leftovers conn sid)
          (dolist (buf (rexel--session-buffers sid))
            (with-current-buffer buf
+             ;; A status may have been removed unseen meanwhile.
+             (rexel--fetch-status 'prune)
              (rexel--sync-theme)
              (rexel--sync-size)
              ;; A port may have opened or closed unseen meanwhile.
@@ -2212,8 +2214,9 @@ Typing while a write is unanswered probes the block's connections."
 
 (defun rexel--on-block-event (conn payload)
   "Handle the block event PAYLOAD of a session on CONN.
-A terminal's `process_changed' event names its foreground process and
-its `ports_changed' event lists the ports its programs listen on.  A
+A terminal's `process_changed' event names its foreground process, its
+`ports_changed' event lists the ports its programs listen on and its
+`program_status_removed' event the status records the server dropped.  A
 tunnel's `connection_requested' event names a connection it accepted."
   (let ((bid (alist-get 'block_id payload))
         (name (alist-get 'name payload))
@@ -2225,7 +2228,8 @@ tunnel's `connection_requested' event names a connection it accepted."
          (with-current-buffer buf
            (pcase name
              ("process_changed" (rexel--on-process-changed conn event))
-             ("ports_changed" (rexel--ports-update event))))))
+             ("ports_changed" (rexel--ports-update event))
+             ("program_status_removed" (rexel--on-status-removed event))))))
       ((pred (equal rexel--tunnel-creator))
        (when (equal name "connection_requested")
          (rexel--forward-requested conn bid event))))))
@@ -2445,8 +2449,9 @@ ticket, and is tried once more with a new one."
        (if-let* ((state (rexel--stream-resume s)))
            (progn
              (setq rexel--data-state state)
-             ;; Sizes asked for during the RESUME were not sent.
+             ;; What was asked for during the RESUME was not sent.
              (when (eq state 'live)
+               (rexel--fetch-status 'prune)
                (rexel--sync-theme)
                (rexel--sync-size)))
          (setf (rexel--stream-marker s)
@@ -2825,9 +2830,11 @@ a time; colors that changed meanwhile follow when it completes."
 ;; A snapshot leaves out the records of OSC 7501 reports; the server
 ;; keeps them, and `terminal.program_status' lists them.
 
-(defun rexel--fetch-status ()
+(defun rexel--fetch-status (&optional prune)
   "Replace this block's program status records with the server's.
-A block or session gone meanwhile, or a server without the method, is no error."
+With PRUNE non-nil, only drop those the server has no more: a `done' one
+acknowledged here stays so.  A block or session gone meanwhile, or a
+server without the method, is no error."
   (when (and (rexel--ready-p rexel--conn)
              (eq rexel--data-state 'live)
              (not (member rexel--session-id
@@ -2844,28 +2851,44 @@ A block or session gone meanwhile, or a server without the method, is no error."
                                  (rexel--error-string err)))
                    ((buffer-live-p buf)
                     (with-current-buffer buf
-                      (rexel--apply-status (alist-get 'records result)))))))
+                      (let ((records (alist-get 'records result)))
+                        (if prune
+                            (rexel--keep-status
+                             (mapcar (lambda (record) (or (alist-get 'id record) ""))
+                                     records))
+                          (rexel--apply-status records))))))))
         (error
          (message "rexel: program_status: %s" (error-message-string err)))))))
 
-(defun rexel--status-entry (record app)
-  "Return RECORD of `terminal.program_status' as the (ID . PLIST) ghostel takes.
-APP is the app to record: the record's own, or the one the server resolved."
-  (let-alist record
-    (cons (or .id "")
-          (list :state (intern-soft .state) :kind (intern-soft .kind)
-                :progress .progress :app app :title .title :msg .msg))))
-
 (defun rexel--apply-status (records)
   "Make RECORDS, as `terminal.program_status' lists them, this block's.
-They show as the program reported them, without notifying."
+They show without notifying."
   (ghostel-set-program-status
-   (mapcar (lambda (record) (rexel--status-entry record (alist-get 'app record)))
+   (mapcar #'rexel-status-entry
            ;; Most recently updated first: RFC 3339 times with the server's
            ;; offset sort as strings.
            (seq-sort-by (lambda (record) (alist-get 'updated_at record))
                         #'string> records))
    t))
+
+(defun rexel--keep-status (ids)
+  "Drop this block's program status records but those with one of IDS.
+Do nothing unless the program reports with OSC 7501: the record can be
+ghostel's of OSC 9;4 progress, which the server does not list."
+  (when (ghostel-status-reporting-p)
+    (let ((kept (seq-filter (lambda (entry) (member (car entry) ids))
+                            ghostel-program-status)))
+      ;; Setting no records ends the reporting for ghostel.
+      (unless (equal kept ghostel-program-status)
+        (ghostel-set-program-status kept)))))
+
+(defun rexel--on-status-removed (event)
+  "Drop the program status records EVENT names, as when their program ended.
+ghostel itself drops those that the terminal's output removes: the event
+can come after newer output, which may have reported them again."
+  (unless (member (alist-get 'reason event) '("clear" "reset" "prompt"))
+    (rexel--keep-status (seq-difference (mapcar #'car ghostel-program-status)
+                                        (alist-get 'ids event)))))
 
 
 ;;; Opening URLs and files
@@ -3248,6 +3271,18 @@ most recently selected."
   (and block-id
        (seq-find (lambda (buffer) (equal (rexel-block-id buffer) block-id))
                  (buffer-list))))
+
+(defun rexel-status-entry (record)
+  "Return a server's program status RECORD as ghostel's (ID . PLIST).
+RECORD is one that `com.superlogical.terminal.program_status' lists, or
+that of a `program_status_changed' event.  The entry is like those of
+`ghostel-program-status', for `ghostel-status-label'.  Its app is the one
+the server resolved, so the entries of several terminals can be mixed."
+  (let-alist record
+    (cons (or .id "")
+          (list :state (intern-soft .state) :kind (intern-soft .kind)
+                :progress .progress :app .effective_app
+                :title .title :msg .msg))))
 
 (defun rexel--host-conn (host)
   "Return the connection to the server labelled HOST, or nil.

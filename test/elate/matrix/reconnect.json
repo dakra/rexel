@@ -42,6 +42,15 @@
     {"assert": {"eval": "(and (rexel-elate-live-p) (= 1 (rexel-elate-count \"^c1-25$\")))"}},
     {"assert": {"eval": "(eq rexel--stream rexel-elate-stream)"}, "comment": "the stream stayed up meanwhile"},
 
+    {"group": "status-gone", "comment": "the status of a program that ends while the control connection is down is gone once it is back, the stream having stayed up"},
+    {"eval": "(rexel-elate-clear-messages)"},
+    {"eval": "(rexel-elate-send \"(printf '\\\\e]7501;state=working:app=elate\\\\e\\\\\\\\'; sleep 0.5)\\n\")"},
+    {"wait": "until", "pred": "ghostel-program-status"},
+    {"eval": "(progn (rexel-elate-drop-connection 'control) (setq rexel-elate-status ghostel-program-status))"},
+    {"wait": "until", "pred": "(rexel-elate-messages-p \"rexel: reconnected to {{host}}\")"},
+    {"wait": "until", "pred": "(null ghostel-program-status)"},
+    {"assert": {"eval": "(and rexel-elate-status (eq rexel--stream rexel-elate-stream))"}},
+
     {"group": "write-in-flight", "comment": "a write whose answer the dropped connection lost is not sent again: the server may have run it, and it must not run twice"},
     {"eval": "(rexel-elate-clear-messages)"},
     {"eval": "(progn (rexel-elate-send \"echo w1-$((7*7))\\r\") (rexel-elate-drop-connection 'control))"},

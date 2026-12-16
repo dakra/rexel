@@ -271,10 +271,8 @@ those without a block buffer to `consult-rexel--statuses'."
                       conn "com.superlogical.terminal.program_status"
                       `((session_id . ,sid) (block_id . ,(alist-get 'block_id block)))
                       (lambda (result _err)
-                        ;; The records of a session's terminals mix, so each
-                        ;; takes the app the server resolved in its own terminal.
                         (seq-doseq (r (alist-get 'records result))
-                          (push (rexel--status-entry r (alist-get 'effective_app r))
+                          (push (rexel-status-entry r)
                                 (alist-get sid statuses nil nil #'equal))))))))
       (setq timer (run-at-time 1.5 nil #'finish))
       (dolist (conn conns)

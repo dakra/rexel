@@ -94,7 +94,7 @@ The rest of this document covers each part in detail.
   =rexel-autostart-server= to =ask= to be asked first or =nil= to never start
   one.  With systemd, =systemctl --user enable --now rex.socket= starts your
   own server on demand instead.
-- [[https://github.com/dakra/ghostel][Ghostel]] 0.66.0 or later, with its native module.
+- [[https://github.com/dakra/ghostel][Ghostel]] 0.69.0 or later, with its native module.
 - [[https://github.com/ahyatt/emacs-websocket][websocket]] 1.15 or later.
 - Emacs 28.1 or later with native JSON support (=json-serialize=): built in
   since Emacs 30, libjansson on 28 and 29.
@@ -962,6 +962,33 @@ The functions run before Rexel acts on the event, so the buffer of a
 block that closed is still there.  They run in the connection's process
 filter and must not prompt or wait; an error in one is shown as a
 message.
+
+** Program status
+
+What the programs in a block report about themselves with OSC 7501, such
+as an agent waiting for an answer, is in a block buffer's
+=ghostel-program-status=, and =ghostel-program-status-functions= run when it
+changes.
+
+For a block without a buffer the server lists the records, and
+=(rexel-status-entry RECORD)= turns each into an entry ghostel's functions
+take:
+
+#+begin_src emacs-lisp
+(rexel-request host "com.superlogical.terminal.program_status"
+               `((session_id . ,session-id) (block_id . ,block-id))
+               (lambda (result _err)
+                 (message "Status:%s"
+                          (or (ghostel-status-label
+                               (mapcar #'rexel-status-entry
+                                       (alist-get 'records result)))
+                              " none"))))
+#+end_src
+
+With the scope =all= the block's [[*Events][events]] tell the changes:
+=program_status_changed= has the new =record= and its =id=, and
+=program_status_removed= the =ids= of the records that are gone.  The ID of
+the program's own record is the empty string.
 
 * Customization
 

@@ -45,12 +45,15 @@ All notable changes to this project will be documented in this file.
   or ends.
 - `rexel-known-hosts`, `rexel-connected-hosts` and `rexel-connect` list
   the servers and connect to one without attaching to a session.
+- `rexel-status-entry` turns a program status record of a server into an
+  entry ghostel's functions take, for blocks without a buffer.
 - `rexel-environment` sets environment variables in the shells of the
   blocks rexel creates, such as `REX_CLIENT`, which has `rex do` and
   `rex open` there ask this Emacs.
 
 ### Changed
 - Requires Rex 1.0.0 or later, for its API revision 31.
+- Requires ghostel 0.69.0.
 - A message over the server's size limit, such as a paste of more than
   a megabyte, is dropped with a message; sent, the server closed the
   connection.
@@ -58,6 +61,9 @@ All notable changes to this project will be documented in this file.
 ### Fixed
 - Emacs before version 31 used a whole CPU core for as long as a server
   at an `ssh://` address was connected.
+- A block buffer kept the program status of a program that was
+  interrupted or ended without clearing it, in a shell that marks no
+  prompts.
 
 ## [0.7.0] — 2026-11-30
 

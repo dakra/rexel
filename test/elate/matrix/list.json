@@ -32,6 +32,17 @@
     {"wait": "until", "pred": "(member (list \"block_event\" \"bell\" l-sid l-host) rexel-elate-events)"},
     {"assert": {"eval": "(null (rexel-block-buffers))"}},
 
+    {"group": "program-status", "comment": "a status reported in a session Emacs is not attached to comes as an event and is listed, both converted for ghostel, and its removal is an event too"},
+    {"eval": "(progn (setq l-status nil) (add-hook 'rexel-event-functions (defun l-note-status (_type payload sid _host) (when (and (equal l-sid sid) (equal \"program_status_changed\" (alist-get 'name payload))) (setq l-status (rexel-status-entry (alist-get 'record (alist-get 'payload payload))))))))"},
+    {"eval": "(rexel-elate-request 'write l-host \"com.superlogical.terminal.write\" `((session_id . ,l-sid) (block_id . ,l-bid) (args . ((data . \"printf '\\\\033]7501;state=blocked:kind=question:app=elate\\\\033\\\\\\\\'; sleep 60\\r\")))))"},
+    {"wait": "until", "pred": "(equal '(\"\" :state blocked :kind question :progress nil :app \"elate\" :title nil :msg nil) l-status)"},
+    {"eval": "(rexel-elate-request 'status l-host \"com.superlogical.terminal.program_status\" `((session_id . ,l-sid) (block_id . ,l-bid)))"},
+    {"wait": "until", "pred": "(rexel-elate-reply 'status)"},
+    {"assert": {"eval": "(equal (list l-status) (mapcar #'rexel-status-entry (alist-get 'records (car (rexel-elate-reply 'status)))))"}},
+    {"assert": {"eval": "(stringp (ghostel-status-label (list l-status)))"}},
+    {"eval": "(rexel-elate-request 'write l-host \"com.superlogical.terminal.write\" `((session_id . ,l-sid) (block_id . ,l-bid) (args . ((data . \"\\C-c\")))))"},
+    {"wait": "until", "pred": "(member (list \"block_event\" \"program_status_removed\" l-sid l-host) rexel-elate-events)"},
+
     {"group": "scope", "comment": "asking for the narrower scope lists the sessions and takes no events away"},
     {"eval": "(rexel-elate-request 'all l-host \"session.attach_all\" '((event_scope . \"session\")))"},
     {"wait": "until", "pred": "(rexel-elate-reply 'all)"},

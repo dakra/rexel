@@ -154,7 +154,7 @@
     {"eval": "(setq st-done (expand-file-name \"st-done\" rexel-elate-files-dir))"},
     {"eval": "(add-hook 'ghostel-notification-functions (defun rexel-elate-note (title body) (push (list title body) rexel-elate-notes)))", "comment": "notifications are recorded from here on"},
     {"eval": "(setq rexel-elate-notes nil)"},
-    {"eval": "(rexel-elate-send (format \"sleep 2; printf '\\\\e]7501;state=blocked:kind=question:app=elate\\\\e\\\\\\\\'; touch %s; sleep 60\\n\" (shell-quote-argument st-done)))"},
+    {"eval": "(rexel-elate-send (format \"(sleep 2; printf '\\\\e]7501;state=blocked:kind=question:app=elate\\\\e\\\\\\\\'; touch %s; sleep 60)\\n\" (shell-quote-argument st-done)))", "comment": "a subshell, as the server keeps what the block's own shell reports"},
     {"wait": "until", "pred": "(rexel-elate-has \"sleep 60\")", "comment": "the shell read the command"},
     {"eval": "(kill-buffer (rexel-elate-block))"},
     {"assert": {"eval": "(and (null (rexel-elate-blocks)) (not (file-exists-p st-done)))"}, "comment": "the buffer is gone before the program reports"},
@@ -172,8 +172,7 @@
     {"focus": "in", "set_focus_state": true},
     {"eval": "(rexel-elate-send \"\\C-c\")"},
     {"wait": "until", "pred": "(rexel-elate-prompt-p)"},
-    {"eval": "(rexel-elate-send \"printf '\\\\e]7501;state=clear\\\\e\\\\\\\\'\\n\")", "comment": "the server forgets the record too, so later attaches start without it"},
-    {"wait": "until", "pred": "(null (buffer-local-value 'ghostel-program-status (rexel-elate-block)))"},
+    {"wait": "until", "pred": "(null (buffer-local-value 'ghostel-program-status (rexel-elate-block)))", "comment": "the program is gone and its status with it, also with a shell that marks no prompts"},
     {"eval": "(setq rexel-kill-buffer-action 'close)"},
 
     {"group": "kill-buffer", "comment": "killing a block buffer closes its block on the server; one running a command asks first"},
