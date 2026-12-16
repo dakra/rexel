@@ -817,6 +817,7 @@ machine's server.
 | =(rexel-connected-hosts)=       | Returns the servers Emacs has an open connection to.                                                                                 |
 | =(rexel-known-hosts)=           | Returns those of =rexel-hosts= and of Rex's own list, and =nil= if a server runs on this machine.  It runs =rex=, so keep what it returns. |
 | =(rexel-connect HOST CALLBACK)= | Connects to a server without attaching to a session, and calls CALLBACK without arguments once the connection is open.               |
+| =(rexel-disconnect HOST)=       | Detaches from every session there, which keep running, and closes the connection.                                                    |
 
 The functions in =rexel-connection-functions= are called with HOST and what
 became of its connection:
@@ -835,16 +836,23 @@ timer and must not prompt or wait.  To connect again after =closed=, call
 =rexel-connect= from a timer some seconds later: it runs =rex= and waits for
 it, and a server that is still gone is =closed= again at once.
 
+=rexel-disconnect= kills the block buffers of every session on HOST, and it
+waits for the server, for a few seconds at most.  A list that closes can
+disconnect to end the [[*Events][events]] of every session it asked for.  As everything
+in Emacs shares the connection, it does so only when =rexel-attached-p= returns
+=nil= for each session on HOST.
+
 ** Sessions and tabs
 
 | Function                                          | Does                                                                                                     |
 |---------------------------------------------------+----------------------------------------------------------------------------------------------------------|
 | =(rexel-attached-p HOST SESSION-ID)=                | Returns non-nil while Emacs is attached to the session, also while a lost connection is redialled.       |
 | =(rexel-attach-session HOST SESSION-ID DISPLAY)=    | Attaches to the session, unless Emacs is, and shows it as DISPLAY says, by default =rexel-attach-display=. |
+| =(rexel-detach-session HOST SESSION-ID)=            | Detaches from the session, which keeps running, and kills its block buffers.                             |
 | =(rexel-create-session HOST LABEL CALLBACK)=        | Creates a session with one shell.                                                                        |
 | =(rexel-create-tab HOST SESSION-ID LABEL CALLBACK)= | Opens a tab with one shell in a session, which Emacs need not be attached to.                            |
 
-All but =rexel-attached-p= need a connection to HOST and signal a
+Those that attach or create need a connection to HOST and signal a
 =user-error= without one.  The =layout= display rebuilds the frame's windows:
 a list stays in a side window with the window parameter
 =no-delete-other-windows=.
@@ -865,6 +873,20 @@ shown as a message.
                      '(display-buffer-use-some-window
                        (inhibit-same-window . t)))))
 #+end_src
+
+To close a block or to move its tab, call the command in the block's buffer,
+or send a [[*Requests to a server][request]] when it has none:
+
+| Action     | In the block's buffer                                                           | Without a buffer                    |
+|------------+---------------------------------------------------------------------------------+-------------------------------------|
+| Close      | =(rexel-close-block)= asks first, and =rexel-undo-close= reopens the block.         | The method =block.close=.             |
+| Move a tab | =(rexel-move-tab SESSION-ID)= keeps the buffers and the port forwards of the tab. | The method =session.transfer_window=. |
+
+A session that loses its last block is destroyed only while Emacs is
+attached to it, see [[*Sessions][Sessions]].
+
+The server calls a tab a window.  It labels one that was given no label
+=Window= and the last eight characters of its =window_id=.
 
 The [[*Events][events]] =client_connected= and =client_disconnected= tell that a client,
 this Emacs included, attached to a session or detached from it.  Call

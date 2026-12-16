@@ -3563,7 +3563,12 @@ The view of whichever session has the block streams the buffer again."
         (should (equal '(("k" "block:00000k" "new" t)
                          ("k" "block:00000k" "session:000002" nil)
                          ("k" "block:00000k" "t" nil))
-                       moved))))))
+                       moved))
+        ;; From Lisp nothing is asked.
+        (setq sent nil moved nil)
+        (with-current-buffer buf (rexel-move-tab "t"))
+        (should-not sent)
+        (should (equal '(("k" "block:00000k" "t" nil)) moved))))))
 
 (ert-deftest rexel-test-kill-buffer-refused-close-shows-block-again ()
   "A block the server refuses to close gets a buffer from the next view."
@@ -5364,6 +5369,106 @@ action's function runs at once."
         (should (equal (list (list host 'closed)) states))
         (should-not rexel--conns)))))
 
+(ert-deftest rexel-test-disconnect ()
+  "Disconnecting leaves the sessions running and forgets the connection."
+  (rexel-test--with-block-buffer sent buf
+    (let* ((conn rexel--conn)
+           (ws (rexel-test--ws))
+           (process (websocket-conn ws))
+           (other (rexel--make-conn :host "studio" :client-id t))
+           (rexel--conns (list other conn))
+           (rexel--exit-timeout 2)
+           (log nil)
+           (answers nil)
+           (rexel-connection-functions
+            (list (lambda (host state) (push (list host state) log)))))
+      (setf (rexel--conn-ws conn) ws
+            (websocket-on-close ws) (lambda (_ws) (push 'on-close log))
+            (websocket-on-message ws) (lambda (_ws _frame) (push 'message log)))
+      (rexel-request nil "session.list" nil
+                     (lambda (_result err) (push (alist-get 'code err) answers)))
+      (cl-letf (((symbol-function 'process-send-string)
+                 (lambda (_process string)
+                   (push (list string (buffer-live-p buf)) log)))
+                ;; The server sends something more before it closes.
+                ((symbol-function 'accept-process-output)
+                 (lambda (&rest _)
+                   (push 'wait log)
+                   (funcall (websocket-on-message ws) ws nil)
+                   (delete-process process)))
+                ((symbol-function 'message) #'ignore))
+        (should-not (rexel-disconnect nil))
+        (should (equal `((,(unibyte-string #x88 #x82 0 0 0 0 3 233) nil)
+                         wait (nil closed))
+                       (reverse log)))
+        (should (equal (list other) rexel--conns))
+        (should (equal '("closed") answers))
+        ;; The programs run on.
+        (dolist (method '("session.destroy" "block.close"))
+          (should-not (rexel-test--find method sent)))
+        ;; Without a connection nothing happens.
+        (setq log nil)
+        (rexel-disconnect nil)
+        (should-not log)))))
+
+(ert-deftest rexel-test-disconnect-without-answer ()
+  "A connection the server does not close, or that is not open, is given up."
+  (dolist (state '(open connecting lost))
+    (rexel-test--with-fake-conn _sent
+      (let* ((conn rexel--conn)
+             (ws (rexel-test--ws (if (eq state 'lost) 'open state)))
+             (rexel--conns (list conn))
+             (rexel--exit-timeout 0.05)
+             (log nil)
+             (messages nil)
+             (rexel-connection-functions
+              (list (lambda (_host state) (push state log)))))
+        (setf (rexel--conn-ws conn) ws
+              (websocket-on-close ws) (lambda (_ws) (rexel--on-dial-close conn))
+              (rexel--conn-client-id conn) (eq state 'open)
+              (rexel--conn-untried conn) '("http://next")
+              (rexel--conn-on-ready conn) (list (lambda (_conn) (push 'ready log)))
+              (rexel--conn-sessions conn) (list (cons "s" "work")))
+        (set-process-sentinel (websocket-conn ws)
+                              (websocket-sentinel "u" nil nil nil nil nil nil))
+        (cl-letf (((symbol-function 'process-send-string) #'ignore)
+                  ((symbol-function 'rexel--dial)
+                   (lambda (&rest _) (push 'dial log)))
+                  ((symbol-function 'message)
+                   (lambda (&rest args)
+                     (push (apply #'format args) messages))))
+          (when (eq state 'lost)
+            (setf (rexel--conn-untried conn) nil)
+            (delete-process (websocket-conn ws))
+            (should (equal '(lost) log))
+            (setq log nil))
+          (let ((timer (rexel--conn-timer conn)))
+            (rexel-disconnect nil)
+            (should-not (memq timer timer-list))))
+        (should-not (process-live-p (websocket-conn ws)))
+        (should-not rexel--conns)
+        (should (equal '(closed) log))
+        (should (equal "rexel: control connection to none closed"
+                       (car messages)))))))
+
+(ert-deftest rexel-test-disconnect-destroys-held-sessions ()
+  "A session kept only for `rexel-undo-close' is destroyed, as when Emacs exits."
+  (rexel-test--with-block-buffer sent buf
+    (let* ((conn rexel--conn)
+           (rexel--conns (list conn))
+           (rexel--exit-timeout 0.05))
+      (setf (rexel--conn-ws conn) (rexel-test--ws 'closed))
+      (kill-buffer buf)
+      (rexel-test--respond conn (car sent) '((revision . 2)))
+      (cl-letf (((symbol-function 'accept-process-output)
+                 (lambda (&rest _)
+                   (rexel-test--respond conn (car sent) '((blocks . [])))))
+                ((symbol-function 'message) #'ignore))
+        (rexel-disconnect nil))
+      (should (equal '((session_id . "k"))
+                     (alist-get 'payload (rexel-test--find "session.destroy" sent))))
+      (should-not rexel--conns))))
+
 ;;; Connection changes
 
 (ert-deftest rexel-test-connection-functions ()
@@ -5424,6 +5529,30 @@ action's function runs at once."
                 (rexel--conn-delay conn) nil)
           (rexel--on-control-close conn)
           (should (equal '(("studio" closed nil)) (funcall take))))))))
+
+;;; Detaching
+
+(ert-deftest rexel-test-detach-session ()
+  "A session is detached from by its ID, also one without a block buffer."
+  (rexel-test--with-block-buffer sent buf
+    (let* ((conn rexel--conn)
+           (rexel--conns (list conn)))
+      (push (cons "empty" "empty") (rexel--conn-sessions conn))
+      ;; Nothing happens for another server or session.
+      (should-not (rexel-detach-session "studio" "k"))
+      (should-not (rexel-detach-session nil "other"))
+      (should-not sent)
+      (should-not (rexel-detach-session nil "empty"))
+      (should (equal '("session.detach" ((session_id . "empty")))
+                     (list (alist-get 'method (car sent))
+                           (alist-get 'payload (car sent)))))
+      (should (buffer-live-p buf))
+      (rexel-detach-session nil "k")
+      (should (equal '((session_id . "k")) (alist-get 'payload (car sent))))
+      (should-not (buffer-live-p buf))
+      (should-not (rexel-attached-p nil "k"))
+      ;; The connection stays.
+      (should (equal (list conn) rexel--conns)))))
 
 ;;; Showing a block
 

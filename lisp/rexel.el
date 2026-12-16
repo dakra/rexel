@@ -44,9 +44,9 @@
 ;; For other packages: `rexel-define-action' offers an action that Rex's
 ;; clients call, as "rex -C LABEL do ACTION" does, `rexel-request' calls
 ;; a method of Rex's control API, `rexel-show-block' shows a block by its
-;; ID, `rexel-connect' connects to a server, and `rexel-event-functions'
-;; and `rexel-connection-functions' run for the events a server sends and
-;; when a connection opens or ends.
+;; ID, `rexel-connect' connects to a server and `rexel-disconnect' leaves
+;; it, and `rexel-event-functions' and `rexel-connection-functions' run
+;; for the events a server sends and when a connection opens or ends.
 ;;
 ;; Both connections are WebSockets, on a server's Unix socket or on its
 ;; network address, such as the one Rex's built-in Tailscale gives it.
@@ -1063,7 +1063,29 @@ redial that fails."
     (rexel--run-connection-functions conn 'closed)))
 
 (defvar rexel--exit-timeout 1
-  "Seconds an exiting Emacs waits for a connection to take its close frame.")
+  "Seconds Emacs waits for a server's answer when it exits or disconnects.")
+
+(defun rexel--send-close (conn)
+  "Send CONN's control connection a close frame and return its process.
+The server ends this client at once and closes the connection, which redials
+nothing; what it still sends is ignored.  Return nil without an open connection
+and for one being written to, as the frame would wait behind that write."
+  (let* ((ws (rexel--conn-ws conn))
+         (process (and ws (websocket-conn ws)))
+         (rexel--connect-timeout rexel--exit-timeout))
+    (when (and ws (eq (websocket-ready-state ws) 'open)
+               (not (rexel--write-earliest process)))
+      (setf (websocket-on-close ws) #'ignore
+            (websocket-on-message ws) #'ignore)
+      (rexel--watched-write
+       process nil
+       ;; Status 1001, going away, under a zero mask key.  websocket.el
+       ;; sends a close frame unmasked, which the server takes for a drop.
+       (lambda ()
+         (process-send-string
+          process (unibyte-string #x88 #x82 0 0 0 0 3 233)))
+       0)
+      process)))
 
 (defun rexel--leave-servers ()
   "Send every control connection a close frame, for `kill-emacs-hook'.
@@ -1078,26 +1100,9 @@ The ssh forwards stop once the server has closed their connections, or after
   (let ((end (+ (float-time) rexel--exit-timeout))
         forwarded)
     (dolist (conn rexel--conns)
-      (ignore-errors
-        (let* ((ws (rexel--conn-ws conn))
-               (process (websocket-conn ws))
-               (rexel--connect-timeout rexel--exit-timeout))
-          (when (and (eq (websocket-ready-state ws) 'open)
-                     (not (rexel--write-earliest process)))
-            ;; The server closes the connection in answer, which must not
-            ;; redial.
-            (setf (websocket-on-close ws) #'ignore)
-            (rexel--watched-write
-             process nil
-             ;; Status 1001, going away, under a zero mask key.  websocket.el
-             ;; sends a close frame unmasked, which the server takes for a
-             ;; drop.
-             (lambda ()
-               (process-send-string
-                process (unibyte-string #x88 #x82 0 0 0 0 3 233)))
-             0)
-            (when (process-get process :ssh)
-              (push process forwarded))))))
+      (when-let* ((process (ignore-errors (rexel--send-close conn)))
+                  ((process-get process :ssh)))
+        (push process forwarded)))
     ;; ssh passes the close frames on only while it runs.
     (while (and (seq-some #'process-live-p forwarded) (< (float-time) end))
       (accept-process-output nil 0.05)))
@@ -1105,14 +1110,15 @@ The ssh forwards stop once the server has closed their connections, or after
 
 (add-hook 'kill-emacs-hook #'rexel--leave-servers)
 
-(defun rexel--destroy-held-sessions ()
-  "Destroy the empty sessions kept for `rexel-undo-close', for an exiting Emacs.
-The server lets their blocks go once Emacs leaves, and no event would destroy
-them then.  Wait up to `rexel--exit-timeout' seconds for the server's answers."
+(defun rexel--destroy-held-sessions (&optional conns)
+  "Destroy the empty sessions kept for `rexel-undo-close' on CONNS.
+CONNS are the connections Emacs is about to leave, by default all: the server
+lets the blocks go then, and no event would destroy the sessions.  Wait up to
+`rexel--exit-timeout' seconds for the server's answers."
   (when rexel-destroy-empty-sessions
     (let ((end (+ (float-time) rexel--exit-timeout))
           (asked nil))
-      (dolist (conn rexel--conns)
+      (dolist (conn (or conns rexel--conns))
         (when-let* (((rexel--ready-p conn))
                     (sids (delete-dups (mapcar #'cdr (rexel--conn-held conn)))))
           (setf (rexel--conn-held conn) nil)
@@ -3354,6 +3360,42 @@ Return nil."
                     'rexel-connection-functions host 'closed)))
     nil))
 
+(defun rexel-disconnect (host)
+  "Detach from every session on the server HOST and close the connection to it.
+HOST is the server's label as `rexel-host' returns it, nil being this
+machine's server.  The sessions keep running; their block buffers are
+killed and their port forwards end, as with `rexel-detach-session'.  A
+session kept only for `rexel-undo-close' is destroyed, as when Emacs
+exits.  A connection being opened or redialled is given up.
+
+`rexel-connection-functions' get `closed' before this function returns.
+It waits for the server's answers, for a few seconds at most, so call it
+from a timer instead of a function that must not wait.  Do nothing
+without a connection.  Return nil."
+  (dolist (conn (seq-filter (lambda (conn) (equal host (rexel--conn-host conn)))
+                            rexel--conns))
+    (rexel--disconnect conn)))
+
+(defun rexel--disconnect (conn)
+  "Detach CONN from its sessions, close it and forget it.
+Wait up to `rexel--exit-timeout' seconds for each of the server's answers."
+  (rexel--forwards-leave conn)
+  (rexel--destroy-held-sessions (list conn))
+  (dolist (sid (mapcar #'car (rexel--conn-sessions conn)))
+    (rexel--forget-session conn sid))
+  (when-let* ((process (ignore-errors (rexel--send-close conn))))
+    (let ((end (+ (float-time) rexel--exit-timeout)))
+      (while (and (process-live-p process) (< (float-time) end))
+        (accept-process-output process 0.05))))
+  (when-let* ((ws (rexel--conn-ws conn)))
+    (setf (websocket-on-close ws) #'ignore)
+    (delete-process (websocket-conn ws)))
+  (when (rexel--conn-timer conn)
+    (cancel-timer (rexel--conn-timer conn)))
+  (setf (rexel--conn-forwarding conn) nil
+        (rexel--conn-on-ready conn) nil)
+  (rexel--on-control-close conn))
+
 (defun rexel-attached-p (host session-id)
   "Return non-nil if Emacs is attached to session SESSION-ID on the server HOST.
 HOST is the server's label as `rexel-host' returns it, nil being this
@@ -3381,6 +3423,16 @@ again after the connection was lost.  Return nil."
     (rexel--with-session
      conn session-id
      (lambda (view) (rexel--show-attached conn session-id view display)))
+    nil))
+
+(defun rexel-detach-session (host session-id)
+  "Detach from session SESSION-ID on the server HOST and kill its block buffers.
+HOST is the server's label as `rexel-host' returns it, nil being this
+machine's server.  The session keeps running, and the connection stays
+open.  Do nothing when Emacs is not attached to the session, see
+`rexel-attached-p'.  Return nil."
+  (when-let* ((conn (rexel--attached-conn host session-id)))
+    (rexel--detach conn session-id)
     nil))
 
 (defun rexel-show-block (host session-id block-id &optional action)
@@ -4007,9 +4059,11 @@ A nil or empty LABEL restores the label the server chose."
   (interactive)
   (unless rexel--conn
     (user-error "Not in a Rex block buffer"))
-  (let ((conn rexel--conn)
-        (sid rexel--session-id)
-        answered)
+  (rexel--detach rexel--conn rexel--session-id))
+
+(defun rexel--detach (conn sid)
+  "Detach CONN from session SID, kill its block buffers and close its forwards."
+  (let (answered)
     ;; The server closes a tunnel block only for a client attached to its
     ;; session, and a detach can overtake a request sent before it.
     (cl-flet ((detach ()
@@ -4121,45 +4175,47 @@ session has the same label."
                       id)))
             sessions)))
 
-(defun rexel-move-tab ()
+(defun rexel-move-tab (&optional target)
   "Move the current block's tab to another session on its server.
-Its programs keep running, and its buffers stay and are named after the
-session, which is attached if it was not.  A name that is no session's
-label creates a session with that label, which
-`rexel-session-label-function' may change."
+Its programs keep running, and its buffers stay and are named after the session,
+which is attached if it was not.  A name that is no session's label creates
+a session with that label, which `rexel-session-label-function' may change.
+From Lisp, TARGET is the ID of the session, and nothing is asked."
   (interactive)
   (rexel--ensure-block-buffer-context)
   (let ((conn rexel--conn)
         (sid rexel--session-id)
         (bid rexel--block-id))
-    (rexel--request
-     conn "session.list" nil
-     (lambda (result err)
-       (if err
-           (message "rexel: session.list: %s" (rexel--error-string err))
-         (let* ((all (alist-get 'sessions result))
-                (choices (rexel--session-choices
-                          (seq-remove (lambda (s) (equal (alist-get 'session_id s) sid))
-                                      all))))
-           (rexel--prompt-later
-            (lambda ()
-              (let* ((name (completing-read "Move tab to Rex session: " choices))
-                     (target (cdr (assoc name choices)))
-                     (same (seq-filter (lambda (s) (equal (alist-get 'label s) name))
-                                       all)))
-                (cond
-                 (target (rexel--move-tab conn sid bid target))
-                 ((string-empty-p name) (message "rexel: no session given"))
-                 (same (message (if (cdr same)
-                                    "rexel: several Rex sessions are labelled %s"
-                                  "rexel: the tab is in Rex session %s")
-                                name))
-                 (t (rexel--create-empty-session
-                     conn (if rexel-session-label-function
-                              (funcall rexel-session-label-function name)
-                            name)
-                     (lambda (target)
-                       (rexel--move-tab conn sid bid target t))))))))))))))
+    (if target
+        (rexel--move-tab conn sid bid target)
+      (rexel--request
+       conn "session.list" nil
+       (lambda (result err)
+         (if err
+             (message "rexel: session.list: %s" (rexel--error-string err))
+           (let* ((all (alist-get 'sessions result))
+                  (choices (rexel--session-choices
+                            (seq-remove (lambda (s) (equal (alist-get 'session_id s) sid))
+                                        all))))
+             (rexel--prompt-later
+              (lambda ()
+                (let* ((name (completing-read "Move tab to Rex session: " choices))
+                       (target (cdr (assoc name choices)))
+                       (same (seq-filter (lambda (s) (equal (alist-get 'label s) name))
+                                         all)))
+                  (cond
+                   (target (rexel--move-tab conn sid bid target))
+                   ((string-empty-p name) (message "rexel: no session given"))
+                   (same (message (if (cdr same)
+                                      "rexel: several Rex sessions are labelled %s"
+                                    "rexel: the tab is in Rex session %s")
+                                  name))
+                   (t (rexel--create-empty-session
+                       conn (if rexel-session-label-function
+                                (funcall rexel-session-label-function name)
+                              name)
+                       (lambda (target)
+                         (rexel--move-tab conn sid bid target t)))))))))))))))
 
 (defun rexel--create-empty-session (conn label callback)
   "Create a session without tabs labelled LABEL on CONN.

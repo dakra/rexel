@@ -625,14 +625,16 @@ connection was down, and one whose making the server never confirmed."
                                      rexel--forwards)))
              (rexel--forward-close-block conn sid bid))))))))
 
-(defun rexel--forwards-leave ()
-  "Close the tunnel blocks of all forwards, for an exiting Emacs.
-Wait up to `rexel--exit-timeout' seconds for the server's answers."
-  (when rexel--forwards
+(defun rexel--forwards-leave (&optional conn)
+  "Close the tunnel blocks of the forwards on CONN, by default of all.
+This is for an Emacs about to leave the server.  Wait up to
+`rexel--exit-timeout' seconds for the server's answers."
+  (when-let* ((forwards (if conn
+                            (rexel--session-forwards conn)
+                          (copy-sequence rexel--forwards))))
     (let ((end (+ (float-time) rexel--exit-timeout))
           done)
-      (rexel--forwards-close (copy-sequence rexel--forwards)
-                             (lambda () (setq done t)))
+      (rexel--forwards-close forwards (lambda () (setq done t)))
       (while (and (not done) (< (float-time) end))
         (accept-process-output nil 0.05)))))
 

@@ -424,6 +424,30 @@ Return the entry of `rexel-test--opened' for the connection this opens."
       (should-not rexel--forwards)
       (should (rexel-test--find "block.close" sent)))))
 
+(ert-deftest rexel-test-disconnect-closes-forwards-first ()
+  "The close frame waits until the server closed the tunnel blocks."
+  (rexel-test--with-forwards sent buf
+    (let* ((conn rexel--conn)
+           (rexel--conns (list conn))
+           (ws (rexel-test--ws))
+           (log nil))
+      (setf (rexel--conn-ws conn) ws)
+      (rexel--forward-open "localhost" (rexel-test--free-port))
+      (rexel-test--tunnel conn sent)
+      (cl-letf (((symbol-function 'accept-process-output)
+                 (lambda (&rest _)
+                   (if log
+                       (delete-process (websocket-conn ws))
+                     (push 'answer log)
+                     (rexel-test--respond conn (rexel-test--find "block.close" sent)
+                                          '((block_id . "block:tunnel"))))))
+                ((symbol-function 'process-send-string)
+                 (lambda (&rest _) (push 'close-frame log)))
+                ((symbol-function 'message) #'ignore))
+        (rexel-disconnect (rexel--conn-host conn)))
+      (should (equal '(answer close-frame) (reverse log)))
+      (should-not rexel--forwards))))
+
 (ert-deftest rexel-test-forwards-resume-takes-blocks-back ()
   "After a redial a tunnel is taken back, and made again when it is gone."
   (rexel-test--with-forwards sent buf

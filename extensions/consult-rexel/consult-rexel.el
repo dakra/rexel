@@ -648,9 +648,7 @@ layout is previewed in the selected window."
   (pcase-let ((`(,conn . ,sid) (consult-rexel--session name t)))
     (unless (consult-rexel--attached-p (cons conn sid))
       (user-error "Rex session %s is not attached" name))
-    (when (rexel--ready-p conn)
-      (rexel--request conn "session.detach" `((session_id . ,sid))))
-    (rexel--forget-session conn sid)))
+    (rexel--detach conn sid)))
 
 (defun consult-rexel--session-request (session method &optional params)
   "Call METHOD with PARAMS for SESSION, a (CONN . SESSION-ID)."

@@ -35,8 +35,9 @@ All notable changes to this project will be documented in this file.
   `session.attach_all` asks for the events of every session.
 - `rexel-create-session` and `rexel-create-tab` start a shell in a new
   session or tab on a server, `rexel-attach-session` attaches to a
-  session by its ID, and `rexel-attached-p` tells whether Emacs is
-  attached to one.
+  session by its ID, `rexel-detach-session` detaches from it, and
+  `rexel-attached-p` tells whether Emacs is attached to one.
+  `rexel-move-tab` takes the ID of the session to move the tab to.
 - `rexel-show-block` shows a block by its ID, attaching to its session
   when Emacs is not attached to it, in the window a `display-buffer`
   action chooses.
@@ -44,7 +45,8 @@ All notable changes to this project will be documented in this file.
   `rexel-connection-functions` when a connection to a server opens, drops
   or ends.
 - `rexel-known-hosts`, `rexel-connected-hosts` and `rexel-connect` list
-  the servers and connect to one without attaching to a session.
+  the servers and connect to one without attaching to a session, and
+  `rexel-disconnect` leaves a server.
 - `rexel-status-entry` turns a program status record of a server into an
   entry ghostel's functions take, for blocks without a buffer.
 - `rexel-environment` sets environment variables in the shells of the
@@ -64,6 +66,8 @@ All notable changes to this project will be documented in this file.
 - A block buffer kept the program status of a program that was
   interrupted or ended without clearing it, in a shell that marks no
   prompts.
+- `consult-rexel-detach-session` left the tunnels of the session's port
+  forwards open on the server.
 
 ## [0.7.0] — 2026-11-30
 
