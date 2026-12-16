@@ -5079,6 +5079,18 @@ action's function runs at once."
       (rexel-request buf "session.view" '((session_id . "other")) callback)
       (should (equal "session.attach_all" (alist-get 'method (car sent)))))))
 
+;;; Servers
+
+(ert-deftest rexel-test-host-conn ()
+  "A label finds the ready one of its connections."
+  (let* ((lost (rexel--make-conn :host "studio"))
+         (ready (rexel--make-conn :host "studio" :client-id t))
+         (rexel--conns (list lost ready)))
+    (should (eq ready (rexel--host-conn "studio")))
+    (setf (rexel--conn-client-id ready) nil)
+    (should (eq lost (rexel--host-conn "studio")))
+    (should-not (rexel--host-conn nil))))
+
 ;;; Showing a block
 
 (ert-deftest rexel-test-show-block ()
@@ -5110,6 +5122,18 @@ action's function runs at once."
                              `((view . ,(rexel-test--view "block:00000o"))))
         (should (equal `((,buf ,rexel--same-window)) shown))
         (should-not messages)
+        ;; With an action of the caller's, at once and after attaching.
+        (let ((action '(display-buffer-use-some-window
+                        (inhibit-same-window . t))))
+          (setq shown nil)
+          (rexel-show-block nil "k" "block:00000k" action)
+          (should (equal `((,buf ,action)) shown))
+          (setq shown nil)
+          (rexel-show-block nil "fourth" "block:00000f" action)
+          (should-not shown)
+          (rexel-test--respond conn (car sent)
+                               `((view . ,(rexel-test--view "block:00000f"))))
+          (should (equal `((,buf ,action)) shown)))
         ;; A block the session no longer has.
         (setq shown nil)
         (rexel-show-block nil "third" "block:gone")

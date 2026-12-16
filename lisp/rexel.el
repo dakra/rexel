@@ -3177,23 +3177,29 @@ most recently selected."
        (seq-find (lambda (buffer) (equal (rexel-block-id buffer) block-id))
                  (buffer-list))))
 
-(defun rexel-show-block (host session-id block-id)
+(defun rexel--host-conn (host)
+  "Return the connection to the server labelled HOST, or nil.
+Of several, a ready one comes first."
+  (seq-find (lambda (conn) (equal host (rexel--conn-host conn)))
+            (append (rexel--ready-conns) rexel--conns)))
+
+(defun rexel-show-block (host session-id block-id &optional action)
   "Show block BLOCK-ID of session SESSION-ID on the server HOST.
 HOST is the server's label as `rexel-host' returns it, nil being this
 machine's server.  Signal a `user-error' without a connection to it.
 
-The block is shown in the selected window.  When it has no buffer, Emacs
-attaches to its session unless it is attached, and shows the block once
-the server answered.  A message says when it cannot: the session or the
-block is gone, or the session is still being attached again after the
-connection was lost.  Return nil."
-  (let ((conn (seq-find (lambda (conn) (equal host (rexel--conn-host conn)))
-                        (rexel--ready-conns))))
-    (unless conn
+The `display-buffer' ACTION chooses the window, by default the selected
+one.  When the block has no buffer, Emacs attaches to its session unless
+it is attached, and shows the block once the server answered.  A message
+says when it cannot: the session or the block is gone, or the session is
+still being attached again after the connection was lost.  Return nil."
+  (let ((conn (rexel--host-conn host))
+        (action (or action rexel--same-window)))
+    (unless (rexel--ready-p conn)
       (user-error "No connection to the Rex server %s" (or host "of this machine")))
-    (unless (rexel--pop-to-block conn block-id rexel--same-window)
+    (unless (rexel--pop-to-block conn block-id action)
       (ghostel-ensure-module)
-      (rexel--show-block conn session-id block-id rexel--same-window))
+      (rexel--show-block conn session-id block-id action))
     ;; The value of an action that ends with this call must be JSON.
     nil))
 
@@ -3242,8 +3248,7 @@ such request on a connection rexel sends `session.attach_all', and
 server, but for those of their blocks."
   (let* ((conn (if (bufferp target)
                    (rexel--buffer-value 'rexel--conn target)
-                 (seq-find (lambda (conn) (equal target (rexel--conn-host conn)))
-                           rexel--conns)))
+                 (rexel--host-conn target)))
          (sid (alist-get 'session_id payload))
          (cell (list (or callback
                          (lambda (_result err)

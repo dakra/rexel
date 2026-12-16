@@ -33,7 +33,8 @@ All notable changes to this project will be documented in this file.
 - `rexel-request` calls a method of Rex's control API on a server Emacs
   is connected to, also for a session Emacs is not attached to.
 - `rexel-show-block` shows a block by its ID, attaching to its session
-  when Emacs is not attached to it.
+  when Emacs is not attached to it, in the window a `display-buffer`
+  action chooses.
 - `rexel-event-functions` are called with each event a server sends.
 - `rexel-environment` sets environment variables in the shells of the
   blocks rexel creates, such as `REX_CLIENT`, which has `rex do` and

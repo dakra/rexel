@@ -715,10 +715,17 @@ BUFFER)= sends files to it.  These go through the server's control
 connection, which =rexel-block-live-p= says nothing about: while it is
 redialled, what is typed waits and an upload fails.
 
-=(rexel-show-block HOST SESSION-ID BLOCK-ID)= shows a block in the
-selected window, also one without a buffer: Emacs then attaches to its
-session first and shows the block once the server answered.  HOST is the
-label of a server Emacs is connected to, as =rexel-host= returns it.
+=(rexel-show-block HOST SESSION-ID BLOCK-ID ACTION)= shows a block, also
+one without a buffer: Emacs then attaches to its session first and shows
+the block once the server answered.  HOST is the label of a server Emacs
+is connected to, as =rexel-host= returns it.  ACTION, a =display-buffer=
+action, chooses the window, by default the selected one.  A list of
+blocks keeps its own window with
+
+#+begin_src emacs-lisp
+(rexel-show-block host session-id block-id
+                  '(display-buffer-use-some-window (inhibit-same-window . t)))
+#+end_src
 
 =rexel-block-mode-hook= runs in a new block buffer before its terminal has
 the block's content, and again when a block whose stream ended is streamed
