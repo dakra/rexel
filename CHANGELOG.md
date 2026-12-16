@@ -4,6 +4,8 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.8.0] — 2026-12-16
+
 ### Added
 - `rex open URL` in a block opens the link with `browse-url`, a link to
   localhost through a forward of its port, and `rex open FILE` visits
@@ -59,6 +61,8 @@ All notable changes to this project will be documented in this file.
 - A message over the server's size limit, such as a paste of more than
   a megabyte, is dropped with a message; sent, the server closed the
   connection.
+- An IPv6 address in the target of a port forward needs brackets, as in
+  `[::1]:80`, since a colon also ends where the forward listens.
 
 ### Fixed
 - Emacs before version 31 used a whole CPU core for as long as a server
@@ -66,6 +70,8 @@ All notable changes to this project will be documented in this file.
 - A block buffer kept the program status of a program that was
   interrupted or ended without clearing it, in a shell that marks no
   prompts.
+- Each connection of a reverse port forward whose target on this machine
+  refused it left a process behind in Emacs.
 - `consult-rexel-detach-session` left the tunnels of the session's port
   forwards open on the server.
 - A session detached, or a port forward closed, while the connection to
