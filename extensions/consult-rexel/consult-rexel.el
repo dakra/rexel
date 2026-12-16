@@ -230,12 +230,6 @@ gets the end of its ID appended, as `rex ls' shows it."
                 entry))
             named)))
 
-(defconst consult-rexel--attach-all
-  '("session.attach_all" ((event_scope . "session")))
-  "The request that lists a server's sessions and opens them to requests.
-Without it a request naming a session the connection is not attached to
-fails.  It also subscribes to every session's events but `block_event'.")
-
 (defun consult-rexel--annotate-session (name)
   "Return the status label of the terminals of the listed session NAME, or nil."
   (ghostel-status-label
@@ -246,7 +240,7 @@ fails.  It also subscribes to every session's events but `block_event'.")
   "Call CALLBACK once CONNS listed their sessions and statuses, or after 1.5 s.
 The sessions go to `consult-rexel--sessions', and the program status of
 those without a block buffer to `consult-rexel--statuses'."
-  (let ((pending 0)
+  (let ((pending (length conns))
         (sessions nil)
         (statuses nil)
         (timer nil))
@@ -261,12 +255,13 @@ those without a block buffer to `consult-rexel--statuses'."
                 (request (conn method payload handler)
                   (when timer
                     (cl-incf pending)
-                    (rexel--request conn method payload
-                                    (lambda (result err)
-                                      (when timer
-                                        (funcall handler result err)
-                                        (when (zerop (cl-decf pending))
-                                          (finish)))))))
+                    (rexel--request conn method payload (answer handler))))
+                (answer (handler)
+                  (lambda (result err)
+                    (when timer
+                      (funcall handler result err)
+                      (when (zerop (cl-decf pending))
+                        (finish)))))
                 (status (conn sid block)
                   ;; Attaching opens no detached block.
                   (when (and (equal (alist-get 'creator_name block)
@@ -283,21 +278,20 @@ those without a block buffer to `consult-rexel--statuses'."
                                 (alist-get sid statuses nil nil #'equal))))))))
       (setq timer (run-at-time 1.5 nil #'finish))
       (dolist (conn conns)
-        (apply #'request conn
-               `(,@consult-rexel--attach-all
-                 ,(lambda (result err)
-                    (when err
-                      (message "rexel: session.attach_all: %s"
-                               (rexel--error-string err)))
-                    (seq-doseq (s (alist-get 'sessions result))
-                      (let ((sid (alist-get 'session_id s)))
-                        (push (cons (alist-get 'label s) (cons conn sid))
-                              sessions)
-                        (unless (consult-rexel--shown-p (cons conn sid))
-                          (request conn "session.list_blocks" `((session_id . ,sid))
-                            (lambda (result _err)
-                              (seq-doseq (block (alist-get 'blocks result))
-                                (status conn sid block))))))))))))))
+        (rexel--list-all-sessions
+         conn (answer
+               (lambda (result err)
+                 (when err
+                   (message "rexel: session.list: %s" (rexel--error-string err)))
+                 (seq-doseq (s (alist-get 'sessions result))
+                   (let ((sid (alist-get 'session_id s)))
+                     (push (cons (alist-get 'label s) (cons conn sid))
+                           sessions)
+                     (unless (consult-rexel--shown-p (cons conn sid))
+                       (request conn "session.list_blocks" `((session_id . ,sid))
+                         (lambda (result _err)
+                           (seq-doseq (block (alist-get 'blocks result))
+                             (status conn sid block))))))))))))))
 
 (defun consult-rexel--shown-p (session)
   "Return non-nil if SESSION, a (CONN . SESSION-ID), has a block buffer."
@@ -667,18 +661,13 @@ layout is previewed in the selected window."
     (rexel--forget-session conn sid)))
 
 (defun consult-rexel--session-request (session method &optional params)
-  "Call METHOD with PARAMS for SESSION, a (CONN . SESSION-ID).
-A connection redialled since it listed its sessions is a new client, so
-`consult-rexel--attach-all' goes first."
+  "Call METHOD with PARAMS for SESSION, a (CONN . SESSION-ID)."
   (pcase-let ((`(,conn . ,sid) session))
-    (apply #'rexel--request conn
-           `(,@consult-rexel--attach-all
-             ,(lambda (_result err)
-                (if err
-                    (message "rexel: session.attach_all: %s"
-                             (rexel--error-string err))
-                  (rexel--request conn method
-                                  `((session_id . ,sid) ,@params))))))))
+    (rexel--with-all-sessions
+     conn (lambda (err)
+            (if err
+                (message "rexel: %s: %s" method (rexel--error-string err))
+              (rexel--request conn method `((session_id . ,sid) ,@params)))))))
 
 (defun consult-rexel-rename-session (name label)
   "Label the listed session NAME LABEL.

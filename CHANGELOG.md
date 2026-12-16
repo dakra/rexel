@@ -31,7 +31,8 @@ All notable changes to this project will be documented in this file.
   `rexel-remove-action` withdraws it.  `rexel-client-label` is the label
   the servers show for this Emacs.
 - `rexel-request` calls a method of Rex's control API on a server Emacs
-  is connected to, also for a session Emacs is not attached to.
+  is connected to, also for a session Emacs is not attached to.  Its
+  `session.attach_all` asks for the events of every session.
 - `rexel-show-block` shows a block by its ID, attaching to its session
   when Emacs is not attached to it, in the window a `display-buffer`
   action chooses.

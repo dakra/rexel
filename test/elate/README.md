@@ -91,6 +91,7 @@ does until the relay starts again.
 | `agent.json` | unix, tcp | `forward`, `again`, `redial`, `replaced`, `replace`, `close`, `detach`, `move`, `last-block` |
 | `open.json` | local, unix | `ask`, `decline`, `unasked`, `localhost`, `file`, `refused` |
 | `actions.json` | local, unix | `action`, `arguments`, `open`, `refuse`, `prompt`, `remove`, `request`, `request-unattached`, `request-refused`, `events`, `environment`, `redial`, `show-block` |
+| `list.json` | unix, tcp, ssh | `connect`, `subscribe`, `scope`, `closed`, `show-block`, `redial`, `once` |
 | `local.json` | — | `directory`, `command-running`, `upload-file`, `remote-file`, `drop`, `yank-media`, `exec-shell`, `port-forward` |
 
 Each scenario's `comment` and its groups' comments say what is checked.

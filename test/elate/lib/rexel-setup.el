@@ -1370,6 +1370,13 @@ This Emacs is not attached to it."
 For `rexel-event-functions'."
   (push (list type (alist-get 'name payload) session host) rexel-elate-events))
 
+(defvar rexel-elate-states nil
+  "The calls `rexel-elate-note-state' got, each (HOST STATE), the last first.")
+
+(defun rexel-elate-note-state (host state)
+  "Note the STATE of the connection to HOST, for `rexel-connection-functions'."
+  (push (list host state) rexel-elate-states))
+
 (defun rexel-elate-event-p (type name session)
   "Return non-nil when the event TYPE, of a block's NAME, came for SESSION.
 The host is that of the block buffer."

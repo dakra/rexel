@@ -871,7 +871,9 @@ for a request.  Without CALLBACK an error is shown as a message.
 CALLBACK can be called before =rexel-request= returns, and else runs in
 the connection's process filter: it must not prompt or wait.
 
-A request can name a session Emacs is not attached to.  Rexel does not
+A request can name a session Emacs is not attached to.
+=session.attach_all= is answered with the sessions, as =session.list= is,
+and asks for the events of all of them, see [[*Events][Events]].  Rexel does not
 send the methods it calls itself, such as =session.attach= and
 =session.detach=, and answers them with =bad_request=.  Type into a
 block through its buffer and not with the terminal's =write= method:
@@ -883,12 +885,32 @@ time.
 The functions in =rexel-event-functions= are called with each event a
 server sends: TYPE, PAYLOAD, SESSION-ID and HOST, the server's label.
 The events are those of the sessions Emacs is attached to and of the
-server itself, for which SESSION-ID is =nil=.  Once =rexel-request= named
-another session, or a consult-rexel picker listed them, those of every
-other session come too, without the events of their blocks.  A block's
-event has the type ="block_event"= and in PAYLOAD the =block_id=, a
-=name= and a =payload= of its own.  =rex events= prints the events as they
-come.
+server itself, for which SESSION-ID is =nil=.  Those of every other
+session come once =rexel-request= sent =session.attach_all=:
+
+#+begin_src emacs-lisp
+(rexel-request host "session.attach_all" '((event_scope . "all"))
+               (lambda (result err)
+                 (unless err
+                   (message "%d sessions"
+                            (length (alist-get 'sessions result))))))
+#+end_src
+
+The scope =session= leaves out the events of the blocks in those sessions
+and of the server's other clients.  It is also what naming such a session
+in a request or a consult-rexel picker asks for.  A connection keeps the
+widest scope asked for on it, for every function in the hook, until it
+closes: ask again when =rexel-connection-functions= tell that it is
+=connected=.  Rex closes a connection that falls more than 8 MiB of events
+behind.
+
+An event says that something changed, and can arrive before the answer to
+an earlier request does.  A package that lists sessions does best to ask
+for what it shows again, shortly after an event.
+
+A block's event has the type ="block_event"= and in PAYLOAD the
+=block_id=, a =name= and a =payload= of its own.  =rex events= prints the
+events as they come.
 
 #+begin_src emacs-lisp
 (add-hook 'rexel-event-functions

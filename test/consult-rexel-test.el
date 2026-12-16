@@ -71,11 +71,15 @@ A failing connection, session or block adds none."
       (should (equal '("session.attach_all" "session.attach_all")
                      (mapcar #'cadr sent)))
       (should (equal '((event_scope . "session")) (nth 2 (car sent))))
+      (let ((inhibit-message t)
+            (requests sent))
+        (consult-rexel-test--answer (assq a requests) '((sessions . [])))
+        (should (equal '("session.list" nil) (seq-subseq (car sent) 1 3)))
+        (consult-rexel-test--answer (assq b requests) nil '((code . "internal"))))
+      (should (= 3 (length sent)))
       (consult-rexel-test--answer
-       (assq a sent) '((sessions . [((label . "one") (session_id . "session:1"))
-                                    ((label . "two") (session_id . "session:2"))])))
-      (let ((inhibit-message t))
-        (consult-rexel-test--answer (assq b sent) nil '((code . "internal"))))
+       (car sent) '((sessions . [((label . "one") (session_id . "session:1"))
+                                 ((label . "two") (session_id . "session:2"))])))
       (should (equal '(("session.list_blocks" ((session_id . "session:2")))
                        ("session.list_blocks" ((session_id . "session:1"))))
                      (mapcar (lambda (r) (seq-subseq r 1 3)) (seq-take sent 2))))
@@ -119,7 +123,7 @@ A failing connection, session or block adds none."
 
 (ert-deftest consult-rexel-test-list-sessions-skips-shown ()
   "A session with a block buffer is listed without fetching its status."
-  (let ((conn (rexel--make-conn))
+  (let ((conn (rexel--make-conn :scope "session"))
         (buffer (generate-new-buffer "consult-rexel-test-block"))
         (consult-rexel--sessions nil)
         (consult-rexel--statuses nil))
@@ -135,10 +139,30 @@ A failing connection, session or block adds none."
           (should (equal `(("one" ,conn . "s")) consult-rexel--sessions)))
       (kill-buffer buffer))))
 
+(ert-deftest consult-rexel-test-list-sessions-send-fails ()
+  "A request that cannot be sent keeps no other server's sessions out."
+  (let ((a (rexel--make-conn :scope "session"))
+        (b (rexel--make-conn :host "b" :scope "session"))
+        (consult-rexel--sessions nil)
+        (consult-rexel--statuses nil)
+        (inhibit-message t)
+        (answer nil)
+        (done 0))
+    (cl-letf (((symbol-function 'rexel--request)
+               (lambda (conn _method _payload callback)
+                 (if (eq conn a) (error "Stalled") (setq answer callback))))
+              ((symbol-function 'consult-rexel--shown-p) #'always))
+      (consult-rexel--list-sessions (list a b) (lambda () (cl-incf done)))
+      (should (= 0 done))
+      (funcall answer '((sessions . [((label . "one") (session_id . "s"))])) nil)
+      (should (= 1 done))
+      (should (equal '("one@b") (mapcar #'car consult-rexel--sessions))))))
+
 (ert-deftest consult-rexel-test-list-sessions-timeout ()
   "Answers after the timeout change nothing and send no requests.
 The sessions and statuses listed by then are used."
-  (let ((a (rexel--make-conn)) (b (rexel--make-conn :host "b"))
+  (let ((a (rexel--make-conn :scope "session"))
+        (b (rexel--make-conn :host "b" :scope "session"))
         (consult-rexel--sessions nil)
         (consult-rexel--statuses nil)
         (timeout nil)
@@ -200,18 +224,24 @@ The sessions and statuses listed by then are used."
 
 (ert-deftest consult-rexel-test-session-request ()
   "A request for a session follows the request that opens the sessions to it."
-  (let ((session (cons (rexel--make-conn) "s")))
+  (let* ((conn (rexel--make-conn))
+         (session (cons conn "s")))
     (consult-rexel-test--with-requests sent
       (consult-rexel--session-request session "session.set_label" '((label . "x")))
       (should (equal '("session.attach_all") (mapcar #'cadr sent)))
-      (consult-rexel-test--answer (car sent) '((sessions . [])))
-      (should (equal '("session.set_label" ((session_id . "s") (label . "x")))
-                     (seq-subseq (car sent) 1 3))))
-    (consult-rexel-test--with-requests sent
-      (consult-rexel--session-request session "session.destroy")
       (let ((inhibit-message t))
         (consult-rexel-test--answer (car sent) nil '((code . "internal"))))
-      (should (= 1 (length sent))))))
+      (should (= 1 (length sent)))
+      (consult-rexel--session-request session "session.set_label" '((label . "x")))
+      (should (equal "session.attach_all" (cadr (car sent))))
+      (consult-rexel-test--answer (car sent) '((sessions . [])))
+      (should (equal '("session.set_label" ((session_id . "s") (label . "x")))
+                     (seq-subseq (car sent) 1 3)))
+      ;; Once open, they stay open.
+      (consult-rexel--session-request session "session.destroy")
+      (should (equal '("session.destroy" ((session_id . "s")))
+                     (seq-subseq (car sent) 1 3)))
+      (should (= 4 (length sent))))))
 
 (ert-deftest consult-rexel-test-session-preview ()
   "A session not attached is previewed by its focused block's text, fetched once."

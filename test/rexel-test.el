@@ -4994,7 +4994,8 @@ action's function runs at once."
           (rexel-request buf "session.view" payload callback))
         (should (equal '("closed") answers))
         (should-not (rexel--conn-waiting conn))
-        (should-not (rexel--conn-all conn))
+        (should-not (rexel--conn-scope conn))
+        (should-not (rexel--conn-scope-waiting conn))
         (should (hash-table-empty-p (rexel--conn-pending conn)))))))
 
 (ert-deftest rexel-test-request-callback-error ()
@@ -5051,7 +5052,7 @@ action's function runs at once."
       (should (equal "session.view" (alist-get 'method (car sent))))
       (should (= 2 (rexel-test--count "session.attach_all" sent)))
       ;; A session attached again after a redial is refused until then.
-      (setf (rexel--conn-all conn) nil
+      (setf (rexel--conn-scope conn) nil
             (rexel--conn-attaching conn) (list "k"))
       (rexel-request buf "session.view" '((session_id . "k")) callback)
       (should (equal "session.attach_all" (alist-get 'method (car sent)))))))
@@ -5072,12 +5073,81 @@ action's function runs at once."
         (rexel--on-control-close conn))
       (should (equal '("closed" "closed") answers))
       (should-not (rexel--conn-waiting conn))
-      (should-not (rexel--conn-all conn))
+      (should-not (rexel--conn-scope conn))
+      (should-not (rexel--conn-scope-waiting conn))
       ;; A redialled connection asks for the sessions again.
       (setf (rexel--conn-client-id conn) t)
       (setq sent nil)
       (rexel-request buf "session.view" '((session_id . "other")) callback)
       (should (equal "session.attach_all" (alist-get 'method (car sent)))))))
+
+(ert-deftest rexel-test-request-all-events ()
+  "A request for the events lists the sessions and only widens their scope."
+  (rexel-test--with-block-buffer sent buf
+    (let* ((conn rexel--conn)
+           (rexel--conns (list conn))
+           (answers nil)
+           (ask (lambda (scope)
+                  (rexel-request
+                   buf "session.attach_all" `((event_scope . ,scope))
+                   (lambda (result err) (push (list scope result err) answers)))))
+           (scopes (lambda ()
+                     (nreverse
+                      (cl-loop for object in sent
+                               when (equal "session.attach_all"
+                                           (alist-get 'method object))
+                               collect (alist-get 'event_scope
+                                                  (alist-get 'payload object)))))))
+      (funcall ask "some")
+      (should (equal "bad_request" (alist-get 'code (nth 2 (pop answers)))))
+      (should-not sent)
+      ;; A wider scope waits for the answer to the narrower one.
+      (funcall ask "session")
+      (funcall ask "all")
+      (funcall ask "session")
+      (should (equal '("session") (funcall scopes)))
+      (rexel-test--respond conn (car sent) '((sessions . [])))
+      (should (equal '("session" "all") (funcall scopes)))
+      (should (equal "session" (rexel--conn-scope conn)))
+      (should (= 2 (rexel-test--count "session.list" sent)))
+      (should-not answers)
+      (let ((lists (seq-take sent 2)))
+        (dolist (object lists)
+          (should (equal "session.list" (alist-get 'method object)))
+          (rexel-test--respond conn object '((sessions . 1)))))
+      (should (equal '(("session" ((sessions . 1)) nil)
+                       ("session" ((sessions . 1)) nil))
+                     answers))
+      (rexel-test--respond conn (nth 2 sent) '((sessions . [])))
+      (should (equal "all" (rexel--conn-scope conn)))
+      (rexel-test--respond conn (car sent) '((sessions . 2)))
+      (should (equal '("all" ((sessions . 2)) nil) (car answers)))
+      ;; Nothing narrows it again.
+      (setq answers nil)
+      (funcall ask "session")
+      (rexel-request buf "session.view" '((session_id . "other")) #'ignore)
+      (should (equal '("session" "all") (funcall scopes)))
+      ;; A close does, and answers what is waiting.
+      (setf (rexel--conn-scope conn) nil)
+      (funcall ask "session")
+      (funcall ask "all")
+      (cl-letf (((symbol-function 'rexel--reconnect) #'ignore)
+                ((symbol-function 'message) #'ignore))
+        (rexel--on-control-close conn))
+      (should (equal '("closed" "closed" "closed")
+                     (mapcar (lambda (answer) (alist-get 'code (nth 2 answer)))
+                             answers)))
+      (should-not (rexel--conn-scope-waiting conn))
+      ;; An error is everyone's, and the next request asks again.
+      (setf (rexel--conn-client-id conn) t)
+      (setq sent nil answers nil)
+      (funcall ask "session")
+      (funcall ask "all")
+      (rexel-test--respond conn (car sent) nil '((code . "internal")))
+      (should (equal '("all" "session") (mapcar #'car answers)))
+      (should-not (rexel--conn-scope conn))
+      (funcall ask "all")
+      (should (equal '("session" "all") (funcall scopes))))))
 
 ;;; Servers
 

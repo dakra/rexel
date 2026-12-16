@@ -351,15 +351,17 @@ BUSY has a session's ID once for each unanswered request of
 `rexel--busy-request' naming it.
 DECLARING is non-nil while a `client.keymap' that declares the actions
 is unanswered, and `again' once they changed since it was sent.
-ALL is t once the server answered a `session.attach_all', and until then
-the functions of `rexel--with-all-sessions' waiting for the answer.
+SCOPE is the `event_scope' of the `session.attach_all' the server last
+answered, and SCOPE-WAITING the (SCOPE . FUNCTION) of each caller of
+`rexel--with-all-sessions' waiting for such an answer.
 WAITING has the callback of each unanswered `rexel-request', in a list
 of its own.
 
 TRAMP is the TRAMP prefix of the remote directory the server was last
 used for, see `rexel--connect-directory'."
   ws endpoints endpoint untried forwarding failure host client-id token timer
-  delay attaching closing held moving busy tramp max-bytes declaring all waiting
+  delay attaching closing held moving busy tramp max-bytes declaring scope
+  scope-waiting waiting
   (next-id 0)
   (pending (make-hash-table :test #'equal))
   (sessions nil)
@@ -747,26 +749,59 @@ An error is shown as a message, unless it says that the session is gone."
            ((equal (alist-get 'code err) "session_not_found"))
            (t (message "rexel: %s: %s" method (rexel--error-string err)))))))
 
-(defun rexel--with-all-sessions (conn function)
+(defun rexel--with-all-sessions (conn function &optional scope)
   "Call FUNCTION once CONN's requests may name any session of its server.
 FUNCTION gets nil, or the error of the `session.attach_all' that asks
 for it.  From then on the server also sends the events of the sessions
-CONN is not attached to, but for those of their blocks."
-  (pcase (rexel--conn-all conn)
-    ('t (funcall function nil))
-    ('nil
-     (let ((answered (lambda (_result err)
-                       (let ((waiting (reverse (rexel--conn-all conn))))
-                         (setf (rexel--conn-all conn) (null err))
-                         (dolist (function waiting)
-                           (funcall function err))))))
-       (setf (rexel--conn-all conn) (list function))
-       (condition-case err
-           (rexel--request conn "session.attach_all"
-                           '((event_scope . "session")) answered)
-         (error (funcall answered nil (rexel--error-object
-                                       "closed" (error-message-string err)))))))
-    (_ (push function (rexel--conn-all conn)))))
+CONN is not attached to, but for those of their blocks unless SCOPE is
+\"all\"; SCOPE is \"session\" by default.  CONN keeps the widest scope
+asked for until it closes."
+  (let ((scope (or scope "session")))
+    (if (member (rexel--conn-scope conn) (list scope "all"))
+        (funcall function nil)
+      (push (cons scope function) (rexel--conn-scope-waiting conn))
+      (unless (cdr (rexel--conn-scope-waiting conn))
+        (rexel--attach-all conn)))))
+
+(defun rexel--attach-all (conn)
+  "Send the `session.attach_all' the functions waiting on CONN need.
+The server runs several of them in no order and keeps the scope of the
+last, so a wider scope asked for meanwhile is requested after the answer."
+  (let* ((scope (if (assoc "all" (rexel--conn-scope-waiting conn)) "all" "session"))
+         (answered
+          (lambda (_result err)
+            (let* ((waiting (rexel--conn-scope-waiting conn))
+                   (wider (unless (or err (equal scope "all"))
+                            (seq-filter (lambda (entry) (equal (car entry) "all"))
+                                        waiting))))
+              (unless err
+                (setf (rexel--conn-scope conn) scope))
+              (setf (rexel--conn-scope-waiting conn) wider)
+              (when wider
+                (rexel--attach-all conn))
+              (dolist (entry (reverse (seq-difference waiting wider #'eq)))
+                (funcall (cdr entry) err))))))
+    (condition-case err
+        (rexel--request conn "session.attach_all" `((event_scope . ,scope))
+                        answered)
+      (error (funcall answered nil (rexel--error-object
+                                    "closed" (error-message-string err)))))))
+
+(defun rexel--list-all-sessions (conn callback &optional scope)
+  "Call CALLBACK with the result of `session.list' on CONN, or its error.
+The requests of CONN may then name the sessions, and their events come,
+see `rexel--with-all-sessions' for SCOPE."
+  (rexel--with-all-sessions
+   conn
+   (lambda (err)
+     (if err
+         (funcall callback nil err)
+       (condition-case failure
+           (rexel--request conn "session.list" nil callback)
+         (error (funcall callback nil
+                         (rexel--error-object
+                          "closed" (error-message-string failure)))))))
+   scope))
 
 (defun rexel--connect (host callback)
   "Call CALLBACK with a ready connection to HOST, opening one if needed.
@@ -992,7 +1027,8 @@ redial that fails."
         (rexel--conn-held conn) nil
         (rexel--conn-busy conn) nil
         (rexel--conn-declaring conn) nil
-        (rexel--conn-all conn) nil)
+        (rexel--conn-scope conn) nil
+        (rexel--conn-scope-waiting conn) nil)
   ;; The answer of a move went with the connection.  The view of whichever
   ;; session has a block streams its closed buffer again.
   (pcase-dolist (`(,bid . ,target) (cl-shiftf (rexel--conn-moving conn) nil))
@@ -3288,7 +3324,7 @@ still being attached again after the connection was lost.  Return nil."
     nil))
 
 (defconst rexel--own-methods
-  '("session.attach" "session.attach_all" "session.bootstrap" "session.detach"
+  '("session.attach" "session.bootstrap" "session.detach"
     "client.keymap" "client.set_label")
   "Methods `rexel-request' does not send.
 They change what rexel keeps track of: the sessions a connection is
@@ -3329,11 +3365,17 @@ it must not prompt or wait.
 A request can name a session Emacs is not attached to.  For the first
 such request on a connection rexel sends `session.attach_all', and
 `rexel-event-functions' then get the events of every session of the
-server, but for those of their blocks."
+server, but for those of their blocks.  METHOD `session.attach_all' asks
+for the events itself and is answered with the sessions, as
+`session.list' is.  Its `event_scope' is \"session\" for the same events, or
+\"all\" for those of the blocks and of the server's clients too.  A
+connection keeps the widest scope asked for on it until it closes; see
+`rexel-connection-functions' for when to ask again."
   (let* ((conn (if (bufferp target)
                    (rexel--buffer-value 'rexel--conn target)
                  (rexel--host-conn target)))
          (sid (alist-get 'session_id payload))
+         (scope (alist-get 'event_scope payload))
          (cell (list (or callback
                          (lambda (_result err)
                            (when err
@@ -3361,6 +3403,13 @@ server, but for those of their blocks."
       (funcall (car cell) nil
                (rexel--error-object "bad_request"
                                    (format "rexel calls %s itself" method))))
+     ((equal method "session.attach_all")
+      (if (not (member scope '("session" "all")))
+          (funcall (car cell) nil
+                   (rexel--error-object
+                    "bad_request" "event_scope must be \"session\" or \"all\""))
+        (push cell (rexel--conn-waiting conn))
+        (rexel--list-all-sessions conn answer scope)))
      (t
       (push cell (rexel--conn-waiting conn))
       ;; A session attached again after a redial is refused until the
