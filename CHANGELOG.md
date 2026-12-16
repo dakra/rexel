@@ -35,7 +35,11 @@ All notable changes to this project will be documented in this file.
 - `rexel-show-block` shows a block by its ID, attaching to its session
   when Emacs is not attached to it, in the window a `display-buffer`
   action chooses.
-- `rexel-event-functions` are called with each event a server sends.
+- `rexel-event-functions` are called with each event a server sends, and
+  `rexel-connection-functions` when a connection to a server opens, drops
+  or ends.
+- `rexel-known-hosts`, `rexel-connected-hosts` and `rexel-connect` list
+  the servers and connect to one without attaching to a session.
 - `rexel-environment` sets environment variables in the shells of the
   blocks rexel creates, such as `REX_CLIENT`, which has `rex do` and
   `rex open` there ask this Emacs.

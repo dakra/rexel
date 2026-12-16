@@ -776,13 +776,13 @@ which =-C= takes too.  =rex -C emacs actions= lists what Emacs offers.
 FUNCTION is called with the arguments as parsed JSON, an object as an
 alist with symbol keys, and with an alist about the call:
 
-| Key                      | Value                                                                           |
-|--------------------------+---------------------------------------------------------------------------------|
-| =host=                   | The label of the server the call came from, as =rexel-host= returns it.         |
-| =buffer=                 | The buffer of the block the caller named, as with =-b "$REX_BLOCK"=, or =nil=.  |
-| =session_id=, =block_id= | The session and the block the caller named, unchecked.                          |
-| =origin=                 | What caused the call, such as ="cli"=.                                          |
-| =requester=              | The calling client as the server sent it; its =principal= is who it runs as.    |
+| Key                  | Value                                                                      |
+|----------------------+----------------------------------------------------------------------------|
+| =host=                 | The label of the server the call came from, as =rexel-host= returns it.      |
+| =buffer=               | The buffer of the block the caller named, as with =-b "$REX_BLOCK"=, or =nil=. |
+| =session_id=, =block_id= | The session and the block the caller named, unchecked.                     |
+| =origin=               | What caused the call, such as ="cli"=.                                       |
+| =requester=            | The calling client as the server sent it; its =principal= is who it runs as. |
 
 Its value is the answer, encoded with =json-serialize=, which =rex do=
 prints.  A =user-error= or a quit refuses the call with its message, and
@@ -806,6 +806,34 @@ of the blocks Rexel creates:
 #+begin_src emacs-lisp
 (setq rexel-environment '("REX_CLIENT=emacs"))
 #+end_src
+
+** Connections
+
+HOST is a server's label as =rexel-host= returns it, =nil= being this
+machine's server.
+
+| Function                      | Does                                                                                                                                 |
+|-------------------------------+--------------------------------------------------------------------------------------------------------------------------------------|
+| =(rexel-connected-hosts)=       | Returns the servers Emacs has an open connection to.                                                                                 |
+| =(rexel-known-hosts)=           | Returns those of =rexel-hosts= and of Rex's own list, and =nil= if a server runs on this machine.  It runs =rex=, so keep what it returns. |
+| =(rexel-connect HOST CALLBACK)= | Connects to a server without attaching to a session, and calls CALLBACK without arguments once the connection is open.               |
+
+The functions in =rexel-connection-functions= are called with HOST and what
+became of its connection:
+
+| State     | Meaning                                                                                  |
+|-----------+------------------------------------------------------------------------------------------|
+| =connected= | The connection is open, for the first time or again.                                     |
+| =lost=      | It dropped, and Rexel redials it, as it does while Emacs is attached to a session there. |
+| =closed=    | It ended or could not be opened, and Rexel does not redial it.                           |
+
+When =rexel-connect= cannot reach a server, CALLBACK is not called and the
+state is =closed=, or stays =lost= while Rexel redials.
+
+These functions and CALLBACK run in the connection's process filter or a
+timer and must not prompt or wait.  To connect again after =closed=, call
+=rexel-connect= from a timer some seconds later: it runs =rex= and waits for
+it, and a server that is still gone is =closed= again at once.
 
 ** Requests to a server
 
@@ -879,29 +907,30 @@ message.
 
 * Customization
 
-| Option                                | Default                    | Meaning                                                      |
-|---------------------------------------+----------------------------+--------------------------------------------------------------|
-| =rexel-hosts=                         | =nil=                      | Servers besides those =rex= knows, see [[*Servers][Servers]]               |
-| =rexel-attach-display=                | =ask=                      | What =rexel-attach= shows: =ask=, =focused= or =layout=      |
-| =rexel-default-session=               | ="emacs"=                  | Label of the session =M-x rexel= shows                       |
-| =rexel-default-session-function=      | =nil=                      | Names the session of =M-x rexel= for a buffer                |
-| =rexel-tramp-hosts=                   | =nil=                      | TRAMP prefixes of servers' machines, by server label         |
-| =rexel-session-label-function=        | =nil=                      | Rewrites the label given to =rexel-new-session=              |
-| =rexel-buffer-name-function=          | =rexel-buffer-name-by-tab= | Names a block buffer, see [[*Sessions][Sessions]]                           |
+| Option                              | Default                  | Meaning                                                |
+|-------------------------------------+--------------------------+--------------------------------------------------------|
+| =rexel-hosts=                         | =nil=                      | Servers besides those =rex= knows, see [[*Servers][Servers]]           |
+| =rexel-attach-display=                | =ask=                      | What =rexel-attach= shows: =ask=, =focused= or =layout=        |
+| =rexel-default-session=               | ="emacs"=                  | Label of the session =M-x rexel= shows                   |
+| =rexel-default-session-function=      | =nil=                      | Names the session of =M-x rexel= for a buffer            |
+| =rexel-tramp-hosts=                   | =nil=                      | TRAMP prefixes of servers' machines, by server label   |
+| =rexel-session-label-function=        | =nil=                      | Rewrites the label given to =rexel-new-session=          |
+| =rexel-buffer-name-function=          | =rexel-buffer-name-by-tab= | Names a block buffer, see [[*Sessions][Sessions]]                     |
 | =rexel-kill-buffer-action=            | =close=                    | What killing a block buffer does: =close=, =keep= or =ask=   |
-| =rexel-undoable-close=                | =t=                        | Let =rexel-undo-close= reopen a block for a minute           |
-| =rexel-destroy-empty-sessions=        | =t=                        | Destroy a session when its last block closes                 |
+| =rexel-undoable-close=                | =t=                        | Let =rexel-undo-close= reopen a block for a minute       |
+| =rexel-destroy-empty-sessions=        | =t=                        | Destroy a session when its last block closes           |
 | =rexel-port-forward-new-ports=        | =message=                  | A block's new port: =message=, =t= to forward it or =nil=    |
 | =rexel-port-forward-when-port-closes= | =remember=                 | A forward whose port closed: =remember=, =close= or =keep=   |
-| =rexel-port-forward-links=            | =t=                        | Open links to localhost through a forward                    |
-| =rexel-open-urls=                     | =ask=                      | What =rex open= in a block gets: =ask=, =t= or =nil=         |
-| =rexel-client-label=                  | =nil=                      | Label of this Emacs on the servers, for =rex -C LABEL=       |
-| =rexel-environment=                   | =nil=                      | Environment variables for the shells Rexel starts            |
-| =rexel-event-functions=               | =nil=                      | Functions called with each event of a server                 |
-| =rexel-prefix-key=                    | ="C-c C-r"=                | Prefix for =rexel-prefix-map= in block buffers               |
+| =rexel-port-forward-links=            | =t=                        | Open links to localhost through a forward              |
+| =rexel-open-urls=                     | =ask=                      | What =rex open= in a block gets: =ask=, =t= or =nil=           |
+| =rexel-client-label=                  | =nil=                      | Label of this Emacs on the servers, for =rex -C LABEL=   |
+| =rexel-environment=                   | =nil=                      | Environment variables for the shells Rexel starts      |
+| =rexel-event-functions=               | =nil=                      | Functions called with each event of a server           |
+| =rexel-connection-functions=          | =nil=                      | Functions called when a connection opens or ends       |
+| =rexel-prefix-key=                    | ="C-c C-r"=                | Prefix for =rexel-prefix-map= in block buffers           |
 | =rexel-autostart-server=              | =t=                        | Start a missing server here or over ssh: =t=, =ask= or =nil= |
-| =rexel-program=                       | ="rex"=                    | The Rex command-line program                                 |
-| =rexel-server-arguments=              | =nil=                      | More arguments for =rex server start=                        |
+| =rexel-program=                       | ="rex"=                    | The Rex command-line program                           |
+| =rexel-server-arguments=              | =nil=                      | More arguments for =rex server start=                    |
 
 Block buffers run =rexel-block-mode=, whose hook =rexel-block-mode-hook= runs
 in each new one.

@@ -5081,6 +5081,16 @@ action's function runs at once."
 
 ;;; Servers
 
+(ert-deftest rexel-test-hosts-for-packages ()
+  "The connected servers are those welcomed, the known ones those listed."
+  (let ((rexel--conns (list (rexel--make-conn :host "studio" :client-id t)
+                            (rexel--make-conn :host "away")
+                            (rexel--make-conn :client-id t))))
+    (should (equal '("studio" nil) (rexel-connected-hosts)))
+    (cl-letf (((symbol-function 'rexel--hosts)
+               (lambda () '((nil "/tmp/rex.sock") ("away" "https://away")))))
+      (should (equal '(nil "away") (rexel-known-hosts))))))
+
 (ert-deftest rexel-test-host-conn ()
   "A label finds the ready one of its connections."
   (let* ((lost (rexel--make-conn :host "studio"))
@@ -5090,6 +5100,136 @@ action's function runs at once."
     (setf (rexel--conn-client-id ready) nil)
     (should (eq lost (rexel--host-conn "studio")))
     (should-not (rexel--host-conn nil))))
+
+(ert-deftest rexel-test-connect-host ()
+  "A server is connected to by its label, and CALLBACK runs once it is."
+  (rexel-test--with-fake-conn _sent
+    (let* ((conn rexel--conn)
+           (rexel--conns nil)
+           (rexel--actions nil)
+           (hosts '((nil "/tmp/rex.sock") ("studio" "https://studio")))
+           (listed 0)
+           (messages nil)
+           (dialled nil)
+           (called 0)
+           (callback (lambda () (cl-incf called))))
+      (cl-letf (((symbol-function 'rexel--hosts)
+                 (lambda () (cl-incf listed) hosts))
+                ((symbol-function 'rexel--dial) (lambda (c) (push c dialled)))
+                ((symbol-function 'message)
+                 (lambda (&rest args) (push (apply #'format args) messages))))
+        (should-not (rexel-connect "studio" callback))
+        (should (equal '("https://studio") (rexel--conn-endpoints (car dialled))))
+        (should (equal "studio" (rexel--conn-host (car dialled))))
+        (should (= 0 called))
+        ;; A second call waits for the same connection, also for one the
+        ;; list has no more, and an error keeps nothing from the others.
+        (setq conn (car dialled) hosts nil)
+        (setf (rexel--conn-forwarding conn) "ssh://studio")
+        (rexel-connect "studio" (lambda () (error "Broke")))
+        (rexel-connect "studio" callback)
+        (should (= 1 (length dialled)))
+        (should (= 1 listed))
+        (rexel--on-control-message conn (rexel-test--welcome-message))
+        (should (= 2 called))
+        (should (member "rexel: Broke" messages))
+        ;; Connected, CALLBACK runs at once.
+        (cl-letf (((symbol-function 'websocket-openp) #'always))
+          (rexel-connect "studio" callback)
+          (rexel-connect "studio"))
+        (should (= 3 called))
+        (should-error (rexel-connect "nowhere") :type 'user-error)
+        (should (= 1 (length dialled)))))))
+
+(ert-deftest rexel-test-connect-host-unreachable ()
+  "A server that cannot be dialled is told as closed, once the call returned."
+  (let* ((rexel--conns nil)
+         (states nil)
+         (timers nil)
+         (rexel-connection-functions
+          (list (lambda (host state) (push (list host state) states))))
+         (messages nil))
+    (cl-letf (((symbol-function 'rexel--hosts)
+               (lambda () '(("gone" "/nowhere/rex.sock") ("refused" "http://refused"))))
+              ((symbol-function 'rexel--ws-open)
+               (lambda (&rest _) (error "Cannot connect")))
+              ((symbol-function 'run-at-time)
+               (lambda (_time _repeat function &rest args)
+                 (push (lambda () (apply function args)) timers)))
+              ((symbol-function 'message)
+               (lambda (&rest args) (push (apply #'format args) messages))))
+      (pcase-dolist (`(,host ,message)
+                     '(("gone" "rexel: Rex server socket /nowhere/rex.sock does not exist")
+                       ("refused" "rexel: Cannot connect")
+                       (nil "rexel: No Rex server runs on this machine")))
+        (setq states nil timers nil messages nil)
+        (should-not (rexel-connect host (lambda () (push 'called states))))
+        (should-not states)
+        (should (member message messages))
+        (mapc #'funcall timers)
+        (should (equal (list (list host 'closed)) states))
+        (should-not rexel--conns)))))
+
+;;; Connection changes
+
+(ert-deftest rexel-test-connection-functions ()
+  "A connection tells when it opens, drops and is given up, each once."
+  (rexel-test--with-fake-conn _sent
+    (let* ((conn rexel--conn)
+           (rexel--conns (list conn))
+           (rexel--actions nil)
+           (states nil)
+           (messages nil)
+           (rexel-connection-functions
+            (list (lambda (&rest _) (error "Broke"))
+                  (lambda (host state)
+                    (push (list host state
+                                (and (member host (rexel-connected-hosts)) t))
+                          states))))
+           (take (lambda () (prog1 (nreverse states) (setq states nil)))))
+      (setf (rexel--conn-host conn) "studio"
+            (rexel--conn-client-id conn) nil)
+      (cl-letf (((symbol-function 'rexel--dial) #'ignore)
+                ((symbol-function 'rexel--reattach) #'ignore)
+                ((symbol-function 'message)
+                 (lambda (&rest args) (push (apply #'format args) messages))))
+        ;; Before the callbacks waiting for the connection.
+        (push (lambda (_conn) (push 'callback states)) (rexel--conn-on-ready conn))
+        (rexel--on-control-message conn (rexel-test--welcome-message))
+        (should (equal '(("studio" connected t) callback) (funcall take)))
+        (should (member "rexel: rexel-connection-functions: Broke" messages))
+        ;; Dropped while attached: once, however many redials fail.
+        (setf (rexel--conn-sessions conn) (list (cons "s" "work")))
+        (rexel--on-control-close conn)
+        (should (equal '(("studio" lost nil)) (funcall take)))
+        (rexel--on-control-close conn)
+        (timer-event-handler (rexel--conn-timer conn))
+        (rexel--on-control-close conn)
+        (should-not states)
+        (rexel--on-control-message conn (rexel-test--welcome-message))
+        (should (equal '(("studio" connected t)) (funcall take)))
+        ;; Detached while redialling, it is given up.
+        (rexel--on-control-close conn)
+        (should (equal '(("studio" lost nil)) (funcall take)))
+        (setf (rexel--conn-sessions conn) nil)
+        (timer-event-handler (rexel--conn-timer conn))
+        (should (equal '(("studio" closed nil)) (funcall take)))
+        (should-not rexel--conns)
+        ;; Closed by a write of the welcome that is given up, it never was
+        ;; connected.
+        (setq rexel--conns (list conn))
+        (setf (rexel--conn-delay conn) nil)
+        (cl-letf (((symbol-function 'rexel--declare-actions)
+                   #'rexel--on-control-close))
+          (rexel--on-control-message conn (rexel-test--welcome-message)))
+        (should (equal '(("studio" closed nil)) (funcall take)))
+        ;; So is one without a session, and one that never opened.
+        (dolist (id '("client:1" nil))
+          (setq rexel--conns (list conn))
+          (setf (rexel--conn-client-id conn) id
+                (rexel--conn-delay conn) nil)
+          (rexel--on-control-close conn)
+          (should (equal '(("studio" closed nil)) (funcall take))))))))
 
 ;;; Showing a block
 

@@ -44,7 +44,9 @@
 ;; For other packages: `rexel-define-action' offers an action that Rex's
 ;; clients call, as "rex -C LABEL do ACTION" does, `rexel-request' calls
 ;; a method of Rex's control API, `rexel-show-block' shows a block by its
-;; ID, and `rexel-event-functions' run for the events a server sends.
+;; ID, `rexel-connect' connects to a server, and `rexel-event-functions'
+;; and `rexel-connection-functions' run for the events a server sends and
+;; when a connection opens or ends.
 ;;
 ;; Both connections are WebSockets, on a server's Unix socket or on its
 ;; network address, such as the one Rex's built-in Tailscale gives it.
@@ -249,6 +251,21 @@ Emacs is attached to, and see `rexel-request' for those of the others.
 The functions run before rexel acts on the event, so the buffer of a
 block that closed is still there.  They run in the connection's process
 filter and must not prompt or wait; an error in one is shown as a message."
+  :type 'hook)
+
+(defcustom rexel-connection-functions nil
+  "Functions called when a connection to a Rex server opens or ends.
+Each is called with HOST, the server's label as `rexel-host' returns it,
+and one of these symbols:
+
+`connected'  The connection is open, for the first time or again.
+`lost'       The connection dropped and rexel redials it, as it does while
+             Emacs is attached to a session of the server.
+`closed'     The connection ended, or could not be opened, and rexel does
+             not redial it.
+
+The functions run in the connection's process filter or sentinel or from
+a timer and must not prompt or wait; an error in one is shown as a message."
   :type 'hook)
 
 (defvar rexel-prefix-map)
@@ -896,7 +913,8 @@ Once no session or callback waits for CONN, it is forgotten instead."
                                (error
                                 (rexel--fail-waiters conn)
                                 (rexel--reconnect conn)))
-                           (rexel--forget-conn conn)))))))
+                           (rexel--forget-conn conn)
+                           (rexel--run-connection-functions conn 'closed)))))))
 
 (defun rexel--fail-waiters (conn)
   "Drop the callbacks waiting for CONN, saying it cannot be reached, and why.
@@ -941,6 +959,9 @@ Return non-nil if there were any."
                ;; After `rexel--reattach': typing can run while this write
                ;; waits for room, and must find the sessions being attached.
                (rexel--declare-actions conn)
+               ;; That write closes CONN when it is given up.
+               (when (rexel--ready-p conn)
+                 (rexel--run-connection-functions conn 'connected))
                (let ((callbacks (nreverse (rexel--conn-on-ready conn))))
                  (setf (rexel--conn-on-ready conn) nil)
                  (dolist (callback callbacks) (funcall callback conn))))
@@ -960,7 +981,9 @@ Return non-nil if there were any."
 Uploads fail either way, and so do downloads still waiting for their
 ticket and the requests of `rexel-request'.  Block streams run on their
 own connections and stay up while CONN redials; without sessions they
-end, and the buffers stay for reading until `rexel-attach' reuses them."
+end, and the buffers stay for reading until `rexel-attach' reuses them.
+`rexel-connection-functions' get `lost' for the drop alone, not for each
+redial that fails."
   (pcase-dolist (`(,_sid . ,timer) (rexel--conn-refresh-timers conn))
     (cancel-timer timer))
   (setf (rexel--conn-refresh-timers conn) nil
@@ -982,12 +1005,14 @@ end, and the buffers stay for reading until `rexel-attach' reuses them."
      conn cell nil
      (rexel--error-object "closed" "The connection to the Rex server closed")))
   (if (rexel--conn-sessions conn)
-      (progn
+      (let ((redialling (rexel--conn-delay conn)))
         (setf (rexel--conn-revisions conn) nil)
-        (unless (or (rexel--fail-waiters conn) (rexel--conn-delay conn))
+        (unless (or (rexel--fail-waiters conn) redialling)
           (message "rexel: connection to %s lost, reconnecting"
                    (rexel--conn-name conn)))
-        (rexel--reconnect conn))
+        (rexel--reconnect conn)
+        (unless redialling
+          (rexel--run-connection-functions conn 'lost)))
     (rexel--forget-conn conn)
     (rexel--forwards-close (rexel--session-forwards conn))
     (dolist (buf (buffer-list))
@@ -998,7 +1023,8 @@ end, and the buffers stay for reading until `rexel-attach' reuses them."
           ;; A password typed now would go nowhere.
           (ghostel-set-password-pid nil))))
     (unless (rexel--fail-waiters conn)
-      (message "rexel: control connection to %s closed" (rexel--conn-name conn)))))
+      (message "rexel: control connection to %s closed" (rexel--conn-name conn)))
+    (rexel--run-connection-functions conn 'closed)))
 
 (defvar rexel--exit-timeout 1
   "Seconds an exiting Emacs waits for a connection to take its close frame.")
@@ -1065,6 +1091,22 @@ them then.  Wait up to `rexel--exit-timeout' seconds for the server's answers."
                   (< (float-time) end))
         (accept-process-output nil 0.05)))))
 
+(defun rexel--run-functions (hook &rest args)
+  "Call the functions of HOOK, a symbol, with ARGS.
+An error in one is shown as a message and keeps nothing from the others."
+  (run-hook-wrapped
+   hook
+   (lambda (function)
+     (condition-case err
+         (apply function args)
+       (error (message "rexel: %s: %s" hook (error-message-string err))))
+     nil)))
+
+(defun rexel--run-connection-functions (conn state)
+  "Call `rexel-connection-functions' for CONN, which is now in STATE."
+  (rexel--run-functions 'rexel-connection-functions
+                        (rexel--conn-host conn) state))
+
 (defun rexel--run-event-functions (conn event)
   "Call `rexel-event-functions' for EVENT received on CONN.
 An event of a session comes inside a `session_event', and is passed
@@ -1072,16 +1114,10 @@ without it."
   (let* ((payload (alist-get 'payload event))
          (session (equal (alist-get 'type event) "session_event"))
          (inner (if session (alist-get 'event payload) event)))
-    (run-hook-wrapped
-     'rexel-event-functions
-     (lambda (function)
-       (condition-case err
-           (funcall function (alist-get 'type inner) (alist-get 'payload inner)
-                    (and session (alist-get 'session_id payload))
-                    (rexel--conn-host conn))
-         (error (message "rexel: rexel-event-functions: %s"
-                         (error-message-string err))))
-       nil))))
+    (rexel--run-functions 'rexel-event-functions
+                          (alist-get 'type inner) (alist-get 'payload inner)
+                          (and session (alist-get 'session_id payload))
+                          (rexel--conn-host conn))))
 
 (defun rexel--on-event (conn event)
   "Handle EVENT received on CONN, after `rexel-event-functions' ran for it.
@@ -3182,6 +3218,54 @@ most recently selected."
 Of several, a ready one comes first."
   (seq-find (lambda (conn) (equal host (rexel--conn-host conn)))
             (append (rexel--ready-conns) rexel--conns)))
+
+(defun rexel-connected-hosts ()
+  "Return the labels of the servers Emacs has an open connection to.
+They are as `rexel-host' returns them, nil being this machine's server."
+  (mapcar #'rexel--conn-host (rexel--ready-conns)))
+
+(defun rexel-known-hosts ()
+  "Return the labels of the servers of `rexel-hosts' and of Rex's own list.
+They are as `rexel-host' returns them; nil, this machine's server, is
+among them while it runs.  Each call runs `rexel-program' and waits for
+it.  A server reached from a TRAMP directory can be connected without
+being listed, see `rexel-connected-hosts'."
+  (mapcar #'car (rexel--hosts)))
+
+(defun rexel-connect (host &optional callback)
+  "Connect to the server HOST without attaching to a session.
+HOST is nil, this machine's server, or a label `rexel-known-hosts' or
+`rexel-connected-hosts' returns; signal a `user-error' for another one.
+Without a connection to HOST this runs `rexel-program' and waits for it.
+This machine's server is not started, see `rexel-start-server'; one
+reached over ssh is, as `rexel-autostart-server' says.
+
+CALLBACK is called without arguments once the connection is open, before
+this function returns if it already is.  Otherwise it runs in the
+connection's process filter and must not prompt or wait; an error in it
+is shown as a message.  When the server cannot be reached, CALLBACK is
+not called and `rexel-connection-functions' get `closed', after this
+function returned; a `lost' connection is redialled further instead.
+Return nil."
+  (let* ((conn (rexel--host-conn host))
+         (known (if conn
+                    (cons host (rexel--conn-endpoints conn))
+                  (assoc host (rexel--hosts)))))
+    (unless (or known (null host))
+      (user-error "No Rex server %s known; see `rexel-hosts'" host))
+    (condition-case err
+        (rexel--connect
+         (or known (error "No Rex server runs on this machine"))
+         (lambda (_conn)
+           (when callback
+             (condition-case err
+                 (funcall callback)
+               (error (message "rexel: %s" (error-message-string err)))))))
+      (error
+       (message "rexel: %s" (error-message-string err))
+       (run-at-time 0 nil #'rexel--run-functions
+                    'rexel-connection-functions host 'closed)))
+    nil))
 
 (defun rexel-show-block (host session-id block-id &optional action)
   "Show block BLOCK-ID of session SESSION-ID on the server HOST.
