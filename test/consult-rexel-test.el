@@ -631,12 +631,9 @@ A spec is (VAR CONN SESSION-ID); the buffers are made in that order."
             ((symbol-function 'rexel--connect)
              (lambda (&rest _) (ert-fail "connected")))
             ((symbol-function 'consult-rexel--list-sessions)
-             (lambda (&rest _) (ert-fail "listed the sessions")))
-            ((symbol-function 'consult-rexel--session)
-             (lambda (&rest _) (ert-fail "looked up the session"))))
+             (lambda (&rest _) (ert-fail "listed the sessions"))))
     (should-error (consult-rexel) :type 'user-error)
-    (should-error (consult-rexel-project) :type 'user-error)
-    (should-error (consult-rexel-attach-session "work") :type 'user-error)))
+    (should-error (consult-rexel-project) :type 'user-error)))
 
 (ert-deftest consult-rexel-test-project-prefix-argument ()
   "With a prefix argument the project picker is `rexel-project'."

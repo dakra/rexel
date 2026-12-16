@@ -302,14 +302,8 @@ those without a block buffer to `consult-rexel--statuses'."
 (defun consult-rexel-attach-session (name)
   "Attach the listed session NAME and show it as `rexel-attach-display' says."
   (interactive (list (consult-rexel--read-session "Attach Rex session: ")))
-  (ghostel-ensure-module)
   (pcase-let ((`(,conn . ,sid) (consult-rexel--session name)))
-    (if (consult-rexel--attached-p (cons conn sid))
-        (rexel--with-view
-         conn sid
-         (lambda (view)
-           (rexel--show-attached conn sid view rexel-attach-display)))
-      (rexel--attach-session conn sid rexel-attach-display))))
+    (rexel-attach-session (rexel--conn-host conn) sid)))
 
 (defun consult-rexel--block-text (conn sid bid callback)
   "Call CALLBACK with the end of the text of block BID in session SID on CONN.

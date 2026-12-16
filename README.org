@@ -835,6 +835,42 @@ timer and must not prompt or wait.  To connect again after =closed=, call
 =rexel-connect= from a timer some seconds later: it runs =rex= and waits for
 it, and a server that is still gone is =closed= again at once.
 
+** Sessions and tabs
+
+| Function                                          | Does                                                                                                     |
+|---------------------------------------------------+----------------------------------------------------------------------------------------------------------|
+| =(rexel-attached-p HOST SESSION-ID)=                | Returns non-nil while Emacs is attached to the session, also while a lost connection is redialled.       |
+| =(rexel-attach-session HOST SESSION-ID DISPLAY)=    | Attaches to the session, unless Emacs is, and shows it as DISPLAY says, by default =rexel-attach-display=. |
+| =(rexel-create-session HOST LABEL CALLBACK)=        | Creates a session with one shell.                                                                        |
+| =(rexel-create-tab HOST SESSION-ID LABEL CALLBACK)= | Opens a tab with one shell in a session, which Emacs need not be attached to.                            |
+
+All but =rexel-attached-p= need a connection to HOST and signal a
+=user-error= without one.  The =layout= display rebuilds the frame's windows:
+a list stays in a side window with the window parameter
+=no-delete-other-windows=.
+
+A new shell starts in =default-directory= if that is on the server, else in
+the home directory, with the variables of =rexel-environment=.
+=rexel-session-label-function= applies to a new session's LABEL.  Creating a
+session or a tab shows nothing: CALLBACK is called with the ID of the
+session and that of the new block, and not at all on an error, which is
+shown as a message.
+
+#+begin_src emacs-lisp
+;; Open a tab and show its shell beside the list.
+(rexel-create-tab host session-id nil
+                  (lambda (session-id block-id)
+                    (rexel-show-block
+                     host session-id block-id
+                     '(display-buffer-use-some-window
+                       (inhibit-same-window . t)))))
+#+end_src
+
+The [[*Events][events]] =client_connected= and =client_disconnected= tell that a client,
+this Emacs included, attached to a session or detached from it.  Call
+=rexel-attached-p= shortly after them, as it still returns =nil= when the
+first one arrives.
+
 ** Requests to a server
 
 =(rexel-request TARGET METHOD PAYLOAD CALLBACK)= calls a method of Rex's
@@ -936,7 +972,7 @@ message.
 | =rexel-default-session=               | ="emacs"=                  | Label of the session =M-x rexel= shows                   |
 | =rexel-default-session-function=      | =nil=                      | Names the session of =M-x rexel= for a buffer            |
 | =rexel-tramp-hosts=                   | =nil=                      | TRAMP prefixes of servers' machines, by server label   |
-| =rexel-session-label-function=        | =nil=                      | Rewrites the label given to =rexel-new-session=          |
+| =rexel-session-label-function=        | =nil=                      | Rewrites the label given for a new session             |
 | =rexel-buffer-name-function=          | =rexel-buffer-name-by-tab= | Names a block buffer, see [[*Sessions][Sessions]]                     |
 | =rexel-kill-buffer-action=            | =close=                    | What killing a block buffer does: =close=, =keep= or =ask=   |
 | =rexel-undoable-close=                | =t=                        | Let =rexel-undo-close= reopen a block for a minute       |

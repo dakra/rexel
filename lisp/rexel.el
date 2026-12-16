@@ -116,7 +116,7 @@ then use the server."
   :type '(repeat string))
 
 (defcustom rexel-session-label-function nil
-  "Function turning a label given to `rexel-new-session' into the one used.
+  "Function turning a label given for a new session into the one used.
 It receives the label, \"\" when none was given, in the buffer the
 command runs from.  An empty or nil result lets the server choose one."
   :type '(choice (const :tag "None" nil) function))
@@ -3255,6 +3255,22 @@ Of several, a ready one comes first."
   (seq-find (lambda (conn) (equal host (rexel--conn-host conn)))
             (append (rexel--ready-conns) rexel--conns)))
 
+(defun rexel--attached-conn (host sid)
+  "Return the connection to the server HOST attached to session SID, or nil."
+  (seq-find (lambda (conn)
+              (and (equal host (rexel--conn-host conn))
+                   (assoc sid (rexel--conn-sessions conn))))
+            rexel--conns))
+
+(defun rexel--ready-host-conn (host &optional sid)
+  "Return the open connection to the server labelled HOST.
+Of several, the one attached to session SID is used.  Signal a
+`user-error' when it is not open."
+  (let ((conn (or (rexel--attached-conn host sid) (rexel--host-conn host))))
+    (unless (rexel--ready-p conn)
+      (user-error "No connection to the Rex server %s" (or host "of this machine")))
+    conn))
+
 (defun rexel-connected-hosts ()
   "Return the labels of the servers Emacs has an open connection to.
 They are as `rexel-host' returns them, nil being this machine's server."
@@ -3303,6 +3319,35 @@ Return nil."
                     'rexel-connection-functions host 'closed)))
     nil))
 
+(defun rexel-attached-p (host session-id)
+  "Return non-nil if Emacs is attached to session SESSION-ID on the server HOST.
+HOST is the server's label as `rexel-host' returns it, nil being this
+machine's server.  Emacs stays attached while a lost connection is redialled.
+
+`rexel-event-functions' get `client_connected' and `client_disconnected'
+when a client attaches to a session or detaches from it, Emacs included.
+The first comes before this function returns non-nil, so call it shortly
+after the event."
+  (and (rexel--attached-conn host session-id) t))
+
+(defun rexel-attach-session (host session-id &optional display)
+  "Attach to session SESSION-ID on the server HOST and show it.
+HOST is the server's label as `rexel-host' returns it, nil being this
+machine's server.  Signal a `user-error' without a connection to it.
+
+DISPLAY is a value of `rexel-attach-display', by default that option's.
+A session Emacs is attached to is shown the same way.  This happens once
+the server answered, in the frame selected then.  A message says when it
+cannot: the session is gone, has no terminal, or is still being attached
+again after the connection was lost.  Return nil."
+  (let ((conn (rexel--ready-host-conn host session-id))
+        (display (or display rexel-attach-display)))
+    (ghostel-ensure-module)
+    (rexel--with-session
+     conn session-id
+     (lambda (view) (rexel--show-attached conn session-id view display)))
+    nil))
+
 (defun rexel-show-block (host session-id block-id &optional action)
   "Show block BLOCK-ID of session SESSION-ID on the server HOST.
 HOST is the server's label as `rexel-host' returns it, nil being this
@@ -3313,10 +3358,8 @@ one.  When the block has no buffer, Emacs attaches to its session unless
 it is attached, and shows the block once the server answered.  A message
 says when it cannot: the session or the block is gone, or the session is
 still being attached again after the connection was lost.  Return nil."
-  (let ((conn (rexel--host-conn host))
+  (let ((conn (rexel--ready-host-conn host session-id))
         (action (or action rexel--same-window)))
-    (unless (rexel--ready-p conn)
-      (user-error "No connection to the Rex server %s" (or host "of this machine")))
     (unless (rexel--pop-to-block conn block-id action)
       (ghostel-ensure-module)
       (rexel--show-block conn session-id block-id action))
@@ -3387,7 +3430,17 @@ connection keeps the widest scope asked for on it until it closes; see
                  (if err
                      (funcall answer nil err)
                    (condition-case failure
-                       (rexel--request conn method payload answer)
+                       (if (equal method "session.new_window")
+                           (rexel--busy-request
+                            conn sid method payload
+                            (lambda (result err)
+                              (funcall answer result err)
+                              ;; The session is in use until the new block
+                              ;; has a buffer.
+                              (when (and result
+                                         (assoc sid (rexel--conn-sessions conn)))
+                                (rexel--with-view conn sid #'ignore))))
+                         (rexel--request conn method payload answer))
                      (error
                       ;; A write given up closed the connection, which
                       ;; answered the request.
@@ -3418,6 +3471,55 @@ connection keeps the widest scope asked for on it until it closes; see
                        (member sid (rexel--conn-attaching conn))))
           (rexel--with-all-sessions conn send)
         (funcall send nil))))))
+
+(defun rexel-create-session (host &optional label callback)
+  "Create a session with one shell on the server HOST.
+HOST is the server's label as `rexel-host' returns it, nil being this
+machine's server.  Signal a `user-error' without a connection to it.
+
+LABEL is the session's label, which `rexel-session-label-function' may
+change; a nil or empty one is left to the server.  The shell starts in
+`default-directory' if that is on the server, else in the home
+directory, with the variables of `rexel-environment'.
+
+Emacs neither attaches to the session nor shows it.  CALLBACK is called
+with the ID of the session and that of its block once the server made
+them; `rexel-show-block' takes both.  It runs in the connection's
+process filter and must not prompt or wait.  On an error CALLBACK is not
+called and a message says why.  Return nil."
+  (let ((conn (rexel--ready-host-conn host)))
+    (ghostel-ensure-module)
+    (when rexel-session-label-function
+      (setq label (funcall rexel-session-label-function (or label ""))))
+    (rexel-request
+     host "session.create"
+     (rexel--new-session-payload label (rexel--shell-directory conn))
+     (lambda (result err)
+       (cond (err (message "rexel: session.create: %s" (rexel--error-string err)))
+             (callback
+              (let ((tab (seq-first (alist-get 'initial_windows result))))
+                (funcall callback (alist-get 'session_id result)
+                         (seq-first (alist-get 'block_ids tab))))))))
+    nil))
+
+(defun rexel-create-tab (host session-id &optional label callback)
+  "Open a tab with one shell in session SESSION-ID on the server HOST.
+Emacs need not be attached to the session.  LABEL is the tab's label; a
+nil or empty one is left to the server.  HOST, the shell's directory and
+environment, and CALLBACK, called with SESSION-ID and the ID of the new
+block, are as for `rexel-create-session'.  Return nil."
+  (let ((conn (rexel--ready-host-conn host)))
+    (ghostel-ensure-module)
+    (rexel-request
+     host "session.new_window"
+     (rexel--new-tab-payload session-id label (rexel--shell-directory conn))
+     (lambda (result err)
+       (cond (err (message "rexel: session.new_window: %s"
+                           (rexel--error-string err)))
+             (callback
+              (funcall callback session-id
+                       (seq-first (alist-get 'block_ids result)))))))
+    nil))
 
 
 ;;; Commands
@@ -3605,17 +3707,22 @@ An attached session comes first.  Of several others, ask which."
                     (funcall callback sid))))
              (funcall callback (car ids)))))))))
 
+(defun rexel--new-session-payload (label cwd &optional tab-label)
+  "Return the payload that creates a session labelled LABEL.
+It has one tab, labelled TAB-LABEL, with a shell in CWD.
+A nil or empty label is left out."
+  `(,@(unless (member label '(nil "")) `((label . ,label)))
+    (initial_windows
+     . ,(vector `(,@(unless (member tab-label '(nil ""))
+                      `((window_label . ,tab-label)))
+                  (layout . ,(rexel--new-shell-layout cwd)))))))
+
 (defun rexel--create-session (conn label cwd callback &optional tab-label)
   "Create a session labelled LABEL on CONN and call CALLBACK with its ID.
 The session has one tab, labelled TAB-LABEL, with a shell in CWD.  A nil
 or empty label is left to the server."
   (rexel--request
-   conn "session.create"
-   `(,@(unless (member label '(nil "")) `((label . ,label)))
-     (initial_windows
-      . ,(vector `(,@(unless (member tab-label '(nil ""))
-                       `((window_label . ,tab-label)))
-                   (layout . ,(rexel--new-shell-layout cwd))))))
+   conn "session.create" (rexel--new-session-payload label cwd tab-label)
    (lambda (result err)
      (if err
          (message "rexel: session.create: %s" (rexel--error-string err))
@@ -3888,14 +3995,18 @@ to show the block with."
     (when-let* ((bid (seq-first (alist-get 'block_ids result))))
       (pop-to-buffer (rexel--ensure-block-buffer conn sid bid) action))))
 
+(defun rexel--new-tab-payload (sid label cwd)
+  "Return the payload that opens a tab with a shell in CWD in session SID.
+A nil or empty LABEL is left out."
+  `((session_id . ,sid) (layout . ,(rexel--new-shell-layout cwd))
+    ,@(unless (member label '(nil "")) `((window_label . ,label)))))
+
 (defun rexel--open-tab (conn sid cwd &optional label action)
   "Open a tab with one shell in CWD in session SID on CONN and show it.
 LABEL labels the tab unless nil or empty.  ACTION is the `display-buffer'
 action to show the shell with."
   (rexel--busy-request
-   conn sid "session.new_window"
-   `((session_id . ,sid) (layout . ,(rexel--new-shell-layout cwd))
-     ,@(unless (member label '(nil "")) `((window_label . ,label))))
+   conn sid "session.new_window" (rexel--new-tab-payload sid label cwd)
    (lambda (result err)
      (rexel--show-new-blocks conn sid result err "session.new_window"
                              action))))

@@ -1734,7 +1734,13 @@ Reports notify."
              (lambda (&rest _) (ert-fail "connected"))))
     (should-error (rexel) :type 'user-error)
     (should-error (rexel-attach) :type 'user-error)
-    (should-error (rexel-new-session) :type 'user-error)))
+    (should-error (rexel-new-session) :type 'user-error)
+    (rexel-test--with-fake-conn sent
+      (let ((rexel--conns (list rexel--conn)))
+        (should-error (rexel-attach-session nil "a") :type 'user-error)
+        (should-error (rexel-create-session nil) :type 'user-error)
+        (should-error (rexel-create-tab nil "a") :type 'user-error)
+        (should-not sent)))))
 
 (ert-deftest rexel-test-size-requests-wait-for-live ()
   (rexel-test--with-fake-conn sent
@@ -3621,7 +3627,11 @@ The view of whichever session has the block streams the buffer again."
 (ert-deftest rexel-test-session-in-use-is-not-destroyed ()
   "An empty session stays while a command's request for it is unanswered."
   (dolist (use (list (lambda (conn) (rexel--with-view conn "k" #'ignore))
-                     (lambda (conn) (rexel--open-tab conn "k" nil))))
+                     (lambda (conn) (rexel--open-tab conn "k" nil))
+                     (lambda (conn)
+                       (let ((rexel--conns (list conn)))
+                         (rexel-request nil "session.new_window"
+                                        '((session_id . "k")) #'ignore)))))
     (rexel-test--with-block-buffer sent buf
       (let ((conn rexel--conn))
         (rexel--on-event conn (rexel-test--block-closed "k" "block:00000k"))
@@ -3632,6 +3642,20 @@ The view of whichever session has the block streams the buffer again."
           (rexel-test--respond conn (car sent) nil
                                '((code . "internal") (message . "no")))
           (should-not (rexel--conn-busy conn))))))
+  ;; So it does until the view with the block of a tab made by its ID.
+  (rexel-test--with-block-buffer sent buf
+    (let* ((conn rexel--conn)
+           (rexel--conns (list conn))
+           (made nil))
+      (rexel--on-event conn (rexel-test--block-closed "k" "block:00000k"))
+      (let ((listing (car sent)))
+        (rexel-request nil "session.new_window" '((session_id . "k"))
+                       (lambda (result _err) (setq made result)))
+        (rexel-test--respond conn (car sent) '((block_ids . ["block:00000n"])))
+        (should made)
+        (should (equal "session.view" (alist-get 'method (car sent))))
+        (rexel-test--respond conn listing '((blocks . [])))
+        (should-not (rexel-test--find "session.destroy" sent)))))
   ;; A tab opened meanwhile has a buffer.
   (rexel-test--with-block-buffer sent buf
     (let ((conn rexel--conn)
@@ -5356,6 +5380,143 @@ action's function runs at once."
                       :type 'user-error)
         (should-error (rexel-show-block "nowhere" "k" "block:00000k")
                       :type 'user-error)))))
+
+(ert-deftest rexel-test-attached-p ()
+  "A session is attached on its server, also while that is redialled."
+  (let ((rexel--conns (list (rexel--make-conn :client-id t)
+                            (rexel--make-conn :host "studio"
+                                              :sessions '(("a" . "work")))
+                            (rexel--make-conn :host "studio" :client-id t))))
+    (should (eq t (rexel-attached-p "studio" "a")))
+    (should-not (rexel-attached-p "studio" "b"))
+    (should-not (rexel-attached-p nil "a"))
+    (should-not (rexel-attached-p "nowhere" "a"))))
+
+(ert-deftest rexel-test-attach-session-by-id ()
+  "A session is attached to unless it is, and shown as DISPLAY says."
+  (rexel-test--with-fake-conn sent
+    (let* ((conn rexel--conn)
+           (rexel--conns (list (rexel--make-conn :host "studio") conn))
+           (rexel-attach-display 'layout)
+           (shown nil)
+           (messages nil))
+      (cl-letf (((symbol-function 'ghostel-ensure-module) #'ignore)
+                ((symbol-function 'rexel--ensure-block-buffer) #'ignore)
+                ((symbol-function 'rexel--show-attached)
+                 (lambda (_conn sid _view display) (push (cons sid display) shown)))
+                ((symbol-function 'message)
+                 (lambda (&rest args) (push (apply #'format args) messages))))
+        (should-not (rexel-attach-session nil "a"))
+        (should-not (rexel-attached-p nil "a"))
+        (should (equal "session.attach" (alist-get 'method (car sent))))
+        (rexel-test--respond conn (car sent)
+                             `((view . ,(rexel-test--view "block:00000a"))))
+        (should (rexel-attached-p nil "a"))
+        (should (equal '(("a" . layout)) shown))
+        (rexel-attach-session nil "a" 'focused)
+        (should (equal "session.view" (alist-get 'method (car sent))))
+        (rexel-test--respond conn (car sent) (rexel-test--view "block:00000a"))
+        (should (equal '("a" . focused) (car shown)))
+        (should-not messages)
+        ;; A session being attached again is not asked for.
+        (setf (rexel--conn-attaching conn) (list "a"))
+        (rexel-attach-session nil "a")
+        (should (= 2 (length sent)))
+        (should (= 1 (length messages)))
+        (should-error (rexel-attach-session "studio" "a") :type 'user-error)))))
+
+(ert-deftest rexel-test-attached-connection-first ()
+  "Of two connections to a server the one attached to the session is used."
+  (rexel-test--with-fake-conn sent
+    (let* ((attached (rexel--make-conn :client-id t :sessions '(("a" . "work"))))
+           (rexel--conns (list rexel--conn attached))
+           (requests (lambda (conn)
+                       (hash-table-count (rexel--conn-pending conn)))))
+      (cl-letf (((symbol-function 'ghostel-ensure-module) #'ignore))
+        (rexel-attach-session nil "a")
+        (rexel-show-block nil "a" "block:00000a")
+        (should (= 2 (funcall requests attached)))
+        (should (= 0 (funcall requests rexel--conn)))
+        (rexel-attach-session nil "b")
+        (should (= 1 (funcall requests rexel--conn)))
+        ;; The other one does not take over while it is redialled.
+        (setf (rexel--conn-client-id attached) nil)
+        (should-error (rexel-attach-session nil "a") :type 'user-error)
+        (should (= 3 (length sent)))))))
+
+(ert-deftest rexel-test-create-session ()
+  "A session is created as `rexel-new-session' does, and not attached to."
+  (rexel-test--with-fake-conn sent
+    (let* ((conn rexel--conn)
+           (rexel--conns (list conn))
+           (rexel-environment '("REX_CLIENT=emacs"))
+           (rexel-session-label-function nil)
+           (default-directory "/usr/lib/")
+           (made nil)
+           (messages nil)
+           (callback (lambda (&rest ids) (push ids made))))
+      (cl-letf (((symbol-function 'ghostel-ensure-module) #'ignore)
+                ((symbol-function 'message)
+                 (lambda (&rest args) (push (apply #'format args) messages))))
+        (should-not (rexel-create-session nil "work" callback))
+        (should (equal `((label . "work")
+                         (initial_windows
+                          . [((layout . ,(rexel--new-shell-layout "/usr/lib")))]))
+                       (alist-get 'payload (car sent))))
+        (rexel-test--respond
+         conn (car sent)
+         '((session_id . "new")
+           (initial_windows . [((window_id . "w") (block_ids . ["block:1"]))])))
+        (should (equal '(("new" "block:1")) made))
+        (should-not (rexel-attached-p nil "new"))
+        (should (= 1 (length sent)))
+        (let ((rexel-session-label-function #'upcase))
+          (rexel-create-session nil "work")
+          (should (equal "WORK" (alist-get 'label (alist-get 'payload (car sent)))))
+          (rexel-create-session nil)
+          (should-not (assq 'label (alist-get 'payload (car sent)))))
+        (rexel-test--respond conn (car sent) '((session_id . "other")))
+        (should-not messages)
+        ;; An error is told, and CALLBACK is not called.
+        (rexel-create-session nil nil callback)
+        (rexel-test--respond conn (car sent) nil
+                             '((code . "internal") (message . "Broke")))
+        (should (= 1 (length made)))
+        (should (equal '("rexel: session.create: Broke (internal)") messages))
+        (should-error (rexel-create-session "studio") :type 'user-error)))))
+
+(ert-deftest rexel-test-create-tab ()
+  "A tab is opened in a session by its ID, attached to or not."
+  (rexel-test--with-block-buffer sent buf
+    (let* ((conn rexel--conn)
+           (rexel--conns (list conn))
+           (default-directory "/usr/lib/")
+           (made nil)
+           (messages nil)
+           (callback (lambda (&rest ids) (push ids made))))
+      (cl-letf (((symbol-function 'ghostel-ensure-module) #'ignore)
+                ((symbol-function 'message)
+                 (lambda (&rest args) (push (apply #'format args) messages))))
+        (should-not (rexel-create-tab nil "k" "logs" callback))
+        (should (equal `((session_id . "k")
+                         (layout . ,(rexel--new-shell-layout "/usr/lib"))
+                         (window_label . "logs"))
+                       (alist-get 'payload (car sent))))
+        (rexel-test--respond conn (car sent)
+                             '((window_id . "w") (block_ids . ["block:1"])))
+        (should (equal '(("k" "block:1")) made))
+        ;; In a session not attached.
+        (rexel-create-tab nil "other" nil callback)
+        (should (equal "session.attach_all" (alist-get 'method (car sent))))
+        (rexel-test--respond conn (car sent) '((sessions . [])))
+        (should (equal "session.new_window" (alist-get 'method (car sent))))
+        (should-not (assq 'window_label (alist-get 'payload (car sent))))
+        (rexel-test--respond conn (car sent) nil
+                             '((code . "session_not_found") (message . "Gone")))
+        (should (= 1 (length made)))
+        (should (equal '("rexel: session.new_window: Gone (session_not_found)")
+                       messages))
+        (should-error (rexel-create-tab "studio" "k") :type 'user-error)))))
 
 ;;; Events
 

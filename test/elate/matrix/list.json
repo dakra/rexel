@@ -1,6 +1,6 @@
 {
   "name": "list",
-  "comment": "What a package that lists every session needs, with the functions for other packages alone: rexel-connect to a server without attaching to a session, rexel-connection-functions as the connection opens, drops and ends, the events of every session through rexel-request, and rexel-show-block beside the list.",
+  "comment": "What a package that lists every session needs, with the functions for other packages alone: rexel-connect to a server without attaching to a session, rexel-connection-functions as the connection opens, drops and ends, the events of every session through rexel-request, rexel-show-block beside the list, and the functions that create sessions and tabs and attach to a session by its ID.",
   "params": {"host": "unix"},
   "variants": {
     "unix": {"host": "unix"},
@@ -88,6 +88,45 @@
     {"eval": "(rexel-elate-request 'label l-host \"session.set_label\" `((session_id . ,l-sid) (label . ,(concat rexel-elate-label \"-again\"))))"},
     {"wait": "until", "pred": "(member (list \"session_label_changed\" nil l-sid l-host) rexel-elate-events)", "comment": "events come in order, so a second bell would have come before"},
     {"assert": {"eval": "(= 1 (seq-count (lambda (event) (equal (seq-take event 2) '(\"block_event\" \"bell\"))) rexel-elate-events))"}},
+
+    {"group": "create-tab", "comment": "a tab is opened in a session Emacs is not attached to, with rexel-environment, and shown beside a list in a side window"},
+    {"eval": "(progn (delete-other-windows) (select-window (setq l-window (display-buffer-in-side-window (get-buffer-create \"*list*\") '((side . left) (window-parameters . ((no-delete-other-windows . t))))))))"},
+    {"assert": {"eval": "(and (rexel-attached-p l-host l-sid) (not (rexel-attached-p l-host l-other)))"}},
+    {"eval": "(setq l-made nil rexel-elate-events nil)"},
+    {"eval": "(let ((rexel-environment '(\"L_MADE=tab\"))) (rexel-create-tab l-host l-other \"made\" (lambda (sid bid) (push bid l-made) (rexel-show-block l-host sid bid l-action))))"},
+    {"wait": "until", "pred": "(and l-made (equal (car l-made) (rexel-block-id (window-buffer))) (rexel-elate-live-p))"},
+    {"assert": {"eval": "(and (= 1 (length l-made)) (rexel-elate-named-p \"made\" nil \"-other\"))"}},
+    {"assert": {"eval": "(equal \"*list*\" (buffer-name (window-buffer l-window)))"}},
+    {"assert": {"eval": "(and (rexel-attached-p l-host l-other) (member (list \"client_connected\" nil l-other l-host) rexel-elate-events) t)"}},
+    {"eval": "(rexel-elate-shell)"},
+    {"wait": "until", "pred": "(rexel-elate-prompt-p)"},
+    {"eval": "(rexel-elate-send \"echo made=$L_MADE\\n\")"},
+    {"wait": "until", "pred": "(string-match-p \"^made=tab\" (rexel-elate-text))"},
+
+    {"group": "create-session", "comment": "a session is created with the label rexel-session-label-function returns, and neither attached to nor shown"},
+    {"eval": "(progn (select-window l-window) (setq l-made nil))"},
+    {"eval": "(let ((rexel-session-label-function (lambda (label) (concat rexel-elate-label label)))) (rexel-create-session l-host \"-made\" (lambda (&rest ids) (setq l-made ids))))"},
+    {"wait": "until", "pred": "l-made"},
+    {"assert": {"eval": "(not (or (rexel-attached-p l-host (car l-made)) (rexel-block-buffer (cadr l-made))))"}},
+    {"eval": "(rexel-elate-request 'all l-host \"session.list\")"},
+    {"wait": "until", "pred": "(rexel-elate-reply 'all)"},
+    {"assert": {"eval": "(seq-some (lambda (session) (and (equal (car l-made) (alist-get 'session_id session)) (equal (concat rexel-elate-label \"-made\") (alist-get 'label session)))) (alist-get 'sessions (car (rexel-elate-reply 'all))))"}},
+
+    {"group": "attach-session", "comment": "a session is attached to by its ID; its layout rebuilds the frame's windows and leaves a side window that asks for it"},
+    {"eval": "(rexel-elate-request 'split l-host \"session.new_split\" `((session_id . ,(car l-made)) (anchor_id . ,(cadr l-made)) (direction . \"horizontal\") (side . \"after\") (layout . ((block . ((flavor . \"com.superlogical.terminal.shell\")))))))"},
+    {"wait": "until", "pred": "(car (rexel-elate-reply 'split))"},
+    {"eval": "(rexel-attach-session l-host (car l-made) 'layout)"},
+    {"wait": "until", "pred": "(= 2 (seq-count (lambda (window) (equal (car l-made) (rexel-session-id (window-buffer window)))) (window-list)))"},
+    {"assert": {"eval": "(and (rexel-attached-p l-host (car l-made)) (= 3 (length (window-list))) (equal \"*list*\" (buffer-name (window-buffer l-window))))"}},
+    {"eval": "(progn (delete-other-windows) (switch-to-buffer \"*scratch*\") (select-window l-window))"},
+    {"eval": "(rexel-attach-session l-host (car l-made) 'focused)", "comment": "attached already"},
+    {"wait": "until", "pred": "(equal (car l-made) (rexel-session-id (window-buffer)))"},
+    {"assert": {"eval": "(and (window-live-p l-window) (equal \"*list*\" (buffer-name (window-buffer l-window))))"}},
+
+    {"group": "detach", "comment": "a detach is an event too, and the session is not attached any more when it comes"},
+    {"eval": "(progn (setq rexel-elate-events nil) (rexel-detach))"},
+    {"assert": {"eval": "(and (not (rexel-attached-p l-host (car l-made))) (rexel-attached-p l-host l-sid))"}},
+    {"wait": "until", "pred": "(member (list \"client_disconnected\" nil (car l-made) l-host) rexel-elate-events)"},
 
     {"group": "cleanup"},
     {"eval": "(rexel-elate-cleanup)"}

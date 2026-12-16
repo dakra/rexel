@@ -33,6 +33,10 @@ All notable changes to this project will be documented in this file.
 - `rexel-request` calls a method of Rex's control API on a server Emacs
   is connected to, also for a session Emacs is not attached to.  Its
   `session.attach_all` asks for the events of every session.
+- `rexel-create-session` and `rexel-create-tab` start a shell in a new
+  session or tab on a server, `rexel-attach-session` attaches to a
+  session by its ID, and `rexel-attached-p` tells whether Emacs is
+  attached to one.
 - `rexel-show-block` shows a block by its ID, attaching to its session
   when Emacs is not attached to it, in the window a `display-buffer`
   action chooses.
