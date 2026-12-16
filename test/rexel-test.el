@@ -1278,6 +1278,43 @@ A tab of one tiled block shows that block, whatever floats above it."
         (should-not (rexel--conn-sessions conn))
         (should (equal "session.detach" (alist-get 'method (car sent))))))))
 
+(ert-deftest rexel-test-detach-while-lost ()
+  "A session detached during a drop is detached on the server after the redial."
+  (rexel-test--with-fake-conn sent
+    (let* ((conn rexel--conn)
+           (request (lambda (sid)
+                      (seq-find (lambda (object)
+                                  (equal sid (alist-get 'session_id
+                                                        (alist-get 'payload object))))
+                                sent))))
+      (setf (rexel--conn-sessions conn) (list (cons "t" "gone") (cons "u" "kept"))
+            (rexel--conn-client-id conn) nil)
+      (rexel--detach conn "t")
+      (should-not sent)
+      (setf (rexel--conn-client-id conn) t)
+      (rexel--reattach conn)
+      ;; A second drop before the answer loses nothing.
+      (setq sent nil)
+      (rexel--reattach conn)
+      ;; Nothing else is sent to it before the answer.
+      (should (equal '("t" "u") (sort (copy-sequence (rexel--conn-attaching conn))
+                                      #'string<)))
+      (should (equal "session.attach" (alist-get 'method (funcall request "t"))))
+      (cl-letf (((symbol-function 'rexel--apply-view)
+                 (lambda (&rest _) (error "Applied"))))
+        (rexel-test--respond conn (funcall request "t") '((view))))
+      (should (equal "session.detach" (alist-get 'method (funcall request "t"))))
+      (should-not (rexel--conn-left conn))
+      (should (equal "session.attach" (alist-get 'method (funcall request "u"))))
+      (should (equal '(("u" . "kept")) (rexel--conn-sessions conn)))
+      ;; One that is gone is forgotten.
+      (setf (rexel--conn-left conn) (list "v"))
+      (rexel--reattach conn)
+      (rexel-test--respond conn (funcall request "v") nil
+                           '((code . "session_not_found")))
+      (should-not (rexel--conn-left conn))
+      (should (equal "session.attach" (alist-get 'method (funcall request "v")))))))
+
 (ert-deftest rexel-test-prefix-map-control-keys ()
   "Every key of `rexel-prefix-map' is bound with Control too."
   (dolist (keys '(("d" "C-d") ("c" "C-c") ("x" "C-x") ("u" "C-u") ("3" "C-3")

@@ -336,6 +336,8 @@ REVISIONS one to the revision of its view last applied, and
 REFRESH-TIMERS one to the timer of its pending view refresh.
 ATTACHING are the IDs of the sessions whose `session.attach' after a redial
 is unanswered: the server refuses their typing and sizing until then.
+LEFT are the IDs of the sessions detached from while the connection was
+lost, until the server is told.
 BLOCKS maps a block ID to its buffer.
 NUMBERS is an alist from a session's ID to the numbers of its tabs and
 blocks, see `rexel--view-numbers'.
@@ -360,7 +362,7 @@ of its own.
 TRAMP is the TRAMP prefix of the remote directory the server was last
 used for, see `rexel--connect-directory'."
   ws endpoints endpoint untried forwarding failure host client-id token timer
-  delay attaching closing held moving busy tramp max-bytes declaring scope
+  delay attaching left closing held moving busy tramp max-bytes declaring scope
   scope-waiting waiting
   (next-id 0)
   (pending (make-hash-table :test #'equal))
@@ -1752,9 +1754,17 @@ the session is detached."
 
 (defun rexel--reattach (conn)
   "Attach CONN again to its sessions and resume their typing and sizing.
-A block whose `data.connect' went with the connection is streamed again."
-  (setf (rexel--conn-attaching conn) (mapcar #'car (rexel--conn-sessions conn)))
-  (pcase-dolist (`(,sid . ,_) (rexel--conn-sessions conn))
+A block whose `data.connect' went with the connection is streamed again.
+A session detached from meanwhile is attached to as well and then detached
+from: the server resumes a client with its sessions, and closes a tunnel
+block only for one attached to its session."
+  (setf (rexel--conn-left conn)
+        (seq-remove (lambda (sid) (assoc sid (rexel--conn-sessions conn)))
+                    (rexel--conn-left conn))
+        (rexel--conn-attaching conn)
+        (append (mapcar #'car (rexel--conn-sessions conn))
+                (copy-sequence (rexel--conn-left conn))))
+  (dolist (sid (copy-sequence (rexel--conn-attaching conn)))
     (dolist (buf (rexel--session-buffers sid))
       (with-current-buffer buf
         (when (eq rexel--conn conn)
@@ -1774,11 +1784,19 @@ A block whose `data.connect' went with the connection is streamed again."
        (setf (rexel--conn-attaching conn)
              (delete sid (rexel--conn-attaching conn)))
        (cond
-        ;; Detached while the request was in flight; the detach may have
-        ;; reached the server first.
+        ;; Detached during the drop, or while the request was in flight, when
+        ;; the detach may have reached the server first.
         ((not (assoc sid (rexel--conn-sessions conn)))
-         (unless err
-           (rexel--request conn "session.detach" `((session_id . ,sid)))))
+         (if err
+             (cl-callf2 delete sid (rexel--conn-left conn))
+           (rexel--forward-close-leftovers
+            conn sid
+            (lambda ()
+              (cl-callf2 delete sid (rexel--conn-left conn))
+              ;; It may have been attached to again.
+              (unless (assoc sid (rexel--conn-sessions conn))
+                (rexel--request conn "session.detach"
+                                `((session_id . ,sid))))))))
         ((equal (alist-get 'code err) "session_not_found")
          (rexel--forget-session conn sid))
         (err
@@ -4062,7 +4080,11 @@ A nil or empty LABEL restores the label the server chose."
   (rexel--detach rexel--conn rexel--session-id))
 
 (defun rexel--detach (conn sid)
-  "Detach CONN from session SID, kill its block buffers and close its forwards."
+  "Detach CONN from session SID, kill its block buffers and close its forwards.
+While CONN is lost, the server is told after the redial.  Without another
+session CONN is not redialled, and the server drops this client by itself."
+  (unless (rexel--ready-p conn)
+    (cl-pushnew sid (rexel--conn-left conn) :test #'equal))
   (let (answered)
     ;; The server closes a tunnel block only for a client attached to its
     ;; session, and a detach can overtake a request sent before it.

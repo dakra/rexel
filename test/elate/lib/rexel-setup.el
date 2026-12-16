@@ -426,6 +426,16 @@ Clients whose connection was lost stay listed for a while and are skipped."
                      (rexel-elate-call "session.list_clients"
                                        `((session_id . ,sid)) conn)))))))
 
+(defun rexel-elate-clients (sid)
+  "Return the IDs of the clients attached to SID, lost ones included."
+  (rexel-elate--control
+   (lambda (conn)
+     (rexel-elate-call "session.attach" `((session_id . ,sid)) conn)
+     (seq-map (lambda (client) (alist-get 'client_id client))
+              (alist-get 'clients
+                         (rexel-elate-call "session.list_clients"
+                                           `((session_id . ,sid)) conn))))))
+
 (defun rexel-elate-view ()
   "Return the server's view of the block buffer's session."
   (with-current-buffer (rexel-elate-block)

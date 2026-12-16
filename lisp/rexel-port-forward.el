@@ -605,25 +605,39 @@ which frees a reverse forward's port.  A block still being made stays."
               (rexel--forward-close-block conn old bid #'make)
             (make)))))))
 
-(defun rexel--forward-close-leftovers (conn sid)
+(defun rexel--forward-close-leftovers (conn sid &optional then)
   "Close the tunnel blocks a rexel left behind in session SID on CONN.
 Those have a label as `rexel--forward-label' makes it and no owner: a
 tunnel loses its owner when the owner's connection ends.  After a redial
-they include this client's own: the block of a forward closed while the
-connection was down, and one whose making the server never confirmed."
-  (when (rexel--conn-host conn)
-    (rexel--request
-     conn "session.list_blocks" `((session_id . ,sid))
-     (lambda (result _err)
-       (seq-doseq (block (alist-get 'blocks result))
-         (let ((bid (alist-get 'block_id block)))
-           (when (and (equal (alist-get 'creator_name block) rexel--tunnel-creator)
-                      (string-prefix-p "rexel " (or (alist-get 'label block) ""))
-                      (null (alist-get 'owner block))
-                      (not (seq-some (lambda (forward)
-                                       (equal bid (rexel--forward-block forward)))
-                                     rexel--forwards)))
-             (rexel--forward-close-block conn sid bid))))))))
+they include this client's own, which it still owns if the server resumed
+it: the block of a forward closed while the connection was down, and one
+whose making the server never confirmed.  While a forward is being made,
+a block this client owns can be that forward's and stays.
+Call THEN once the server has answered for each."
+  (let ((pending 1))
+    (cl-flet ((done ()
+                (when (and (zerop (cl-decf pending)) then)
+                  (funcall then))))
+      (if (not (rexel--conn-host conn))
+          (done)
+        (rexel--request
+         conn "session.list_blocks" `((session_id . ,sid))
+         (lambda (result _err)
+           (seq-doseq (block (alist-get 'blocks result))
+             (let ((bid (alist-get 'block_id block))
+                   (owner (alist-get 'owner block)))
+               (when (and (equal (alist-get 'creator_name block) rexel--tunnel-creator)
+                          (string-prefix-p "rexel " (or (alist-get 'label block) ""))
+                          (or (null owner)
+                              (and (equal owner (rexel--conn-client-id conn))
+                                   (not (seq-some #'rexel--forward-making
+                                                  (rexel--session-forwards conn sid)))))
+                          (not (seq-some (lambda (forward)
+                                           (equal bid (rexel--forward-block forward)))
+                                         rexel--forwards)))
+                 (cl-incf pending)
+                 (rexel--forward-close-block conn sid bid #'done))))
+           (done)))))))
 
 (defun rexel--forwards-leave (&optional conn)
   "Close the tunnel blocks of the forwards on CONN, by default of all.

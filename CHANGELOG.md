@@ -68,6 +68,9 @@ All notable changes to this project will be documented in this file.
   prompts.
 - `consult-rexel-detach-session` left the tunnels of the session's port
   forwards open on the server.
+- A session detached, or a port forward closed, while the connection to
+  the server was lost: once reconnected, Emacs stayed attached to the
+  session on the server, and the forward's port stayed open there.
 
 ## [0.7.0] — 2026-11-30
 

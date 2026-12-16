@@ -527,6 +527,34 @@ The old block closes first, which frees a reverse forward's port."
       (should (rexel-test--find "session.list_blocks" sent))
       (should (rexel-test--find "com.superlogical.terminal.ports" sent)))))
 
+(ert-deftest rexel-test-detach-while-lost-closes-the-tunnel ()
+  "A tunnel of a session detached during a drop is closed before the detach.
+Attached to again meanwhile, the session is not detached from."
+  (dolist (again '(nil t))
+    (rexel-test--with-forwards sent buf
+      (let ((conn rexel--conn))
+        (rexel--forward-open "localhost" (rexel-test--free-port))
+        (rexel-test--tunnel conn sent)
+        (setf (rexel--conn-client-id conn) nil)
+        (setq sent nil)
+        (rexel-detach)
+        (should-not rexel--forwards)
+        (should-not sent)
+        (setf (rexel--conn-client-id conn) t)
+        (rexel--reattach conn)
+        (rexel-test--respond conn (rexel-test--find "session.attach" sent) '((view)))
+        (rexel-test--respond
+         conn (rexel-test--find "session.list_blocks" sent)
+         '((blocks . [((block_id . "block:tunnel") (label . "rexel 1:localhost:1")
+                       (creator_name . "com.superlogical.tunnel"))])))
+        (should-not (rexel-test--find "session.detach" sent))
+        (when again
+          (setf (rexel--conn-sessions conn) (list (cons "k" "work"))))
+        (rexel-test--respond conn (rexel-test--find "block.close" sent)
+                             '((block_id . "block:tunnel")))
+        (should (eq again (not (rexel-test--find "session.detach" sent))))
+        (should-not (rexel--conn-left conn))))))
+
 (ert-deftest rexel-test-reattach-refused-closes-the-sessions-forwards ()
   "A session that cannot be attached again keeps no forward."
   (rexel-test--with-forwards sent buf
@@ -569,6 +597,19 @@ The old block closes first, which frees a reverse forward's port."
                                           (alist-get 'block_id
                                                      (alist-get 'payload object))))
                                    sent))))
+      ;; A resumed client still owns the block of a forward closed during the
+      ;; drop.  While a forward is made, the block can be that one's.
+      (setf (rexel--conn-client-id conn) "client:me")
+      (dolist (making '(t nil))
+        (setf (rexel--forward-making (car rexel--forwards)) making)
+        (setq sent nil)
+        (rexel--forward-close-leftovers conn "k")
+        (rexel-test--respond
+         conn (car sent)
+         `((blocks . [((block_id . "block:own") (label . "rexel 1:localhost:1")
+                       (creator_name . ,tunnel) (owner . "client:me"))])))
+        (should (equal (unless making '((session_id . "k") (block_id . "block:own")))
+                       (alist-get 'payload (rexel-test--find "block.close" sent)))))
       ;; This machine's server has none.
       (setf (rexel--conn-host conn) nil)
       (setq sent nil)
