@@ -18,15 +18,14 @@ All notable changes to this project will be documented in this file.
 ### Changed
 - A block's output no longer keeps Emacs busy.  With a ghostel newer
   than 0.69.0, its native module makes a terminal's connection itself
-  and parses the output on a thread of its own, for a server at a Unix
-  socket, an http address or behind ssh.  4 MB of output, which kept a
-  fresh Emacs busy for half a second, most of it collecting garbage,
-  take Emacs under a millisecond besides drawing the result.
+  and parses the output on a thread of its own.  4 MB of output, which
+  kept a fresh Emacs busy for half a second, most of it collecting
+  garbage, take Emacs under a millisecond besides drawing the result.
 - Where Emacs reads the output itself, it takes a fraction of the time:
-  about 0.1 s for those 4 MB.  That is so for a server at an https
-  address, as one on Tailscale has, and with an older ghostel.
-  The output goes to the terminal as it arrives and is copied twice on
-  the way, not 15 times.
+  about 0.1 s for those 4 MB.  That is so with an older ghostel, for
+  an https address that is no tailnet name under `ts.net`, and where
+  the module cannot make the connection.  The output goes to the
+  terminal as it arrives and is copied twice on the way, not 15 times.
 
 ### Fixed
 - A block's output could be shown out of order at the start of its

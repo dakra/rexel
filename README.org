@@ -1083,8 +1083,12 @@ leads to a named pipe.
 
 Ghostel's native module makes a terminal's connection itself and parses
 the output on a thread of its own, so a lot of output leaves Emacs free
-for everything else.  The connection to an https address, as a server on
-Tailscale has, is Emacs's own, and Emacs passes the output on.
+for everything else.  Of the https addresses, the module connects only to
+a tailnet name, one under =ts.net=: it checks a certificate less strictly
+than Emacs does, which suits a network that authenticates its hosts.
+Emacs makes the connection to any other https address and passes the
+output on, as it does with a ghostel that has no streams and where the
+module cannot make the connection.
 
 * Related packages
 
