@@ -10,6 +10,13 @@ All notable changes to this project will be documented in this file.
   garbage, take about 0.1 s.  A block's output goes to the terminal as
   it arrives and is copied twice on the way, not 15 times.
 
+### Fixed
+- A block's output could be shown out of order at the start of its
+  stream or after a reconnect, when more of it arrived while Emacs
+  waited to send the server a request.
+- A block stopped updating with "malformed data handshake" when its
+  connection dropped again while a reconnect was being answered.
+
 ## [0.8.0] — 2026-12-16
 
 ### Added

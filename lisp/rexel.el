@@ -600,15 +600,16 @@ websocket.el for the handshake and framing."
   "Pass PROCESS OUTPUT to websocket.el once a whole frame is buffered.
 `websocket-outer-filter' copies all buffered input on every read, so
 a large frame arriving in many reads would cost quadratic time.
-A connection marked `:streaming' gets its payload as it arrives instead,
-and its reads are handled one after the other: a read that arrives
-while a handler of the connection runs waits for it to return."
+A connection marked `:streaming' gets its payload as it arrives instead.
+The reads of one marked `:in-order' are handled one after the other: a
+read that arrives while a handler of the connection runs waits for it to
+return.  A streaming connection needs that mark."
   (process-put process :last-read (float-time))
   (process-put process :queued (cons output (process-get process :queued)))
   (let ((handling (process-get process :handling)))
     ;; Emacs reads a connection again while one of its handlers waits
     ;; for room in a socket.
-    (unless (and handling (process-get process :streaming))
+    (unless (and handling (process-get process :in-order))
       (process-put process :handling t)
       (unwind-protect
           (while (rexel--ws-read process))
@@ -2450,20 +2451,30 @@ Return `welcome' for a WELCOME, a REJECT's reason code, or nil."
 (defun rexel--open-stream (hello)
   "Connect this buffer's stream to the data endpoint and send HELLO."
   (let ((buf (current-buffer))
-        (stream rexel--stream))
+        (stream rexel--stream)
+        closed)
     (setf (rexel--stream-ws stream)
           (rexel--open-data-ws
            "rex.data.terminal.v1" hello
            (lambda (ws frame)
-             (rexel--on-data buf stream (websocket-frame-payload frame))
-             ;; After its WELCOME the connection carries a stream of bytes,
-             ;; whatever the messages.
-             (when (and (buffer-live-p buf)
-                        (eq stream (buffer-local-value 'rexel--stream buf))
-                        (memq (buffer-local-value 'rexel--data-state buf)
-                              '(snapshot live)))
-               (process-put (websocket-conn ws) :streaming t)))
-           (lambda (_ws) (rexel--on-data-close buf stream))))))
+             ;; websocket.el decodes every frame of a read before it handles
+             ;; the first.  The server sends again what a connection that
+             ;; closed in between had left.
+             (unless closed
+               (rexel--on-data buf stream (websocket-frame-payload frame))
+               ;; After its WELCOME the connection carries a stream of bytes,
+               ;; whatever the messages.
+               (when (and (buffer-live-p buf)
+                          (eq stream (buffer-local-value 'rexel--stream buf))
+                          (memq (buffer-local-value 'rexel--data-state buf)
+                                '(snapshot live)))
+                 (process-put (websocket-conn ws) :streaming t))))
+           (lambda (_ws)
+             (setq closed t)
+             (rexel--on-data-close buf stream))))
+    ;; The handler writes to the control connection: at the WELCOME of a
+    ;; resume and at the end of a snapshot.
+    (process-put (websocket-conn (rexel--stream-ws stream)) :in-order t)))
 
 (defun rexel--resume-stream ()
   "Reopen this buffer's dropped data connection and continue its stream.
