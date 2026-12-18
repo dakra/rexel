@@ -234,6 +234,293 @@
             (should (= 0 (rexel--stream-received rexel--stream))))
         (mapc #'rexel-test--ws-delete wss)))))
 
+(defvar rexel-test--native-received 0
+  "What the stand-in for `ghostel-stream-received' returns.")
+
+(defmacro rexel-test--with-native-streams (calls &rest body)
+  "Run BODY in a block buffer whose streams ghostel would read.
+ghostel's stream functions are stand-ins whose calls collect in CALLS as
+\(FUNCTION . ARGUMENTS), newest first.  The server is at a Unix socket,
+and `rexel--open-ws-stream' is recorded too."
+  (declare (indent 1))
+  `(rexel-test--with-fake-conn _sent
+     (let ((,calls nil)
+           (rexel-test--native-received 0)
+           (rexel--native-stream-error nil)
+           (inhibit-message t))
+       (setf (rexel--conn-endpoint rexel--conn) "/run/rex.sock")
+       (cl-letf (((symbol-function 'ghostel-open-stream)
+                  (lambda (&rest args) (push (cons 'open args) ,calls)))
+                 ((symbol-function 'ghostel-stream-accept)
+                  (lambda (&optional marker) (push (list 'accept marker) ,calls)))
+                 ((symbol-function 'ghostel-stream-received)
+                  (lambda () rexel-test--native-received))
+                 ((symbol-function 'ghostel-stream-probe)
+                  (lambda () (push (list 'probe) ,calls)))
+                 ((symbol-function 'ghostel-close-stream)
+                  (lambda () (push (list 'close) ,calls)))
+                 ((symbol-function 'rexel--open-ws-stream)
+                  (lambda (hello) (push (list 'ws hello) ,calls)))
+                 ((symbol-function 'rexel--fetch-status)
+                  (lambda (&optional prune) (push (list 'status prune) ,calls)))
+                 ((symbol-function 'rexel--sync-theme) #'ignore)
+                 ((symbol-function 'rexel--sync-size) #'ignore))
+         (setq rexel--data-state 'welcome rexel--stream (rexel--make-stream))
+         ,@body))))
+
+(defun rexel-test--native-event (calls event &optional data)
+  "Hand EVENT with DATA to the handler of the newest stream opened in CALLS."
+  (funcall (nth 5 (assq 'open calls)) event data))
+
+(defun rexel-test--native-accepts (calls)
+  "Return the markers the streams in CALLS were accepted with, oldest first."
+  (nreverse (mapcar #'cadr (seq-filter (lambda (call) (eq (car call) 'accept))
+                                       calls))))
+
+(ert-deftest rexel-test-native-stream-dials-the-endpoint ()
+  (rexel-test--with-native-streams calls
+    (rexel--open-stream "hello")
+    (pcase-let ((`(open ,endpoint ,resource ,protocol ,hello ,_handler . ,keys)
+                 (car calls)))
+      (should (equal endpoint "/run/rex.sock"))
+      (should (equal resource "/api/data"))
+      (should (equal protocol "rex.data.terminal.v1"))
+      (should (equal hello "hello"))
+      (should (equal (plist-get keys :host) "rex"))
+      (should (= (plist-get keys :timeout) rexel--connect-timeout))
+      (should (= (plist-get keys :keepalive) rexel--keepalive-interval))
+      (should (plist-get keys :snapshot))
+      (should-not (plist-get keys :resume)))
+    (should (rexel--stream-native rexel--stream))
+    ;; A URL names the host itself, and may have a path.
+    (setf (rexel--conn-endpoint rexel--conn) "http://[::1]:7297/rex"
+          rexel--stream (rexel--make-stream))
+    (rexel--open-stream "hello")
+    (pcase-let ((`(open ,endpoint ,resource ,_ ,_ ,_ . ,keys) (car calls)))
+      (should (equal endpoint '(tcp "::1" 7297)))
+      (should (equal resource "/rex/api/data"))
+      (should-not (plist-get keys :host)))))
+
+(ert-deftest rexel-test-native-stream-goes-through-the-ssh-forward ()
+  (rexel-test--with-native-streams calls
+    (let ((ssh (rexel--make-ssh)) forward stale)
+      (cl-letf (((symbol-function 'rexel--ssh-address)
+                 (lambda (_endpoint) forward))
+                ((symbol-function 'rexel--ssh-get) (lambda (_endpoint) ssh))
+                ((symbol-function 'rexel--ssh-stale)
+                 (lambda (through) (push through stale))))
+        (setf (rexel--conn-endpoint rexel--conn) "ssh://host")
+        ;; Without a forward the WebSocket of Emacs reports that.
+        (rexel--open-stream "hello")
+        (should (equal (car calls) '(ws "hello")))
+        ;; Each connection is a command.
+        (setq forward '("ssh" "host" "rex"))
+        (rexel--open-stream "again")
+        (should (equal (car calls) '(ws "again")))
+        (should-not rexel--native-stream-error)
+        (setq forward "/tmp/forward.sock"
+              rexel--stream (rexel--make-stream))
+        (rexel--open-stream "hello")
+        (should (equal (nth 1 (car calls)) "/tmp/forward.sock"))
+        (should (equal (plist-get (nthcdr 6 (car calls)) :host) "rex"))
+        ;; A server that stopped, and a peer that went silent.
+        (rexel-test--native-event calls 'closed '(eof))
+        (should (equal stale (list ssh)))
+        (setq rexel--data-state 'welcome
+              rexel--stream (rexel--make-stream :native t))
+        (rexel-test--native-event calls 'closed '(error "ConnectionResetByPeer"))
+        (should (equal stale (list ssh ssh)))
+        (setq stale (list ssh))
+        (setq rexel--data-state 'live
+              rexel--stream (rexel--make-stream :native t))
+        (rexel-test--native-event calls 'closed '(timeout))
+        (should (equal stale (list ssh ssh)))
+        ;; A connection that ends once it streams says nothing about ssh.
+        (setq rexel--data-state 'live
+              rexel--stream (rexel--make-stream :native t))
+        (rexel-test--native-event calls 'closed '(eof))
+        (should (= 2 (length stale)))))))
+
+(ert-deftest rexel-test-native-stream-falls-back-to-the-websocket ()
+  (rexel-test--with-native-streams calls
+    ;; ghostel makes no TLS connection.
+    (setf (rexel--conn-endpoint rexel--conn) "https://rex.example")
+    (rexel--open-stream "hello")
+    (should (equal calls '((ws "hello"))))
+    (should-not (rexel--stream-native rexel--stream))
+    (should-not rexel--native-stream-error)
+    (setf (rexel--conn-endpoint rexel--conn) "npipe:////./pipe/rex")
+    (rexel--open-stream "pipe")
+    (should (equal (car calls) '(ws "pipe")))
+    (should-not rexel--native-stream-error)
+    ;; A module without streams.
+    (setf (rexel--conn-endpoint rexel--conn) "/run/rex.sock"
+          rexel--stream (rexel--make-stream))
+    (cl-letf (((symbol-function 'ghostel-open-stream)
+               (lambda (&rest _) (error "No streams"))))
+      (rexel--open-stream "again"))
+    (should (equal (car calls) '(ws "again")))
+    (should-not (rexel--stream-native rexel--stream))
+    (should (equal rexel--native-stream-error '(error "No streams")))))
+
+(ert-deftest rexel-test-native-stream-falls-back-when-it-cannot-connect ()
+  "Emacs sends the HELLO that the module could not."
+  (rexel-test--with-native-streams calls
+    (dolist (reason '((connect "AddressFamilyNotSupported")
+                      (handshake "NotUpgraded")))
+      (setq rexel--data-state 'welcome rexel--stream (rexel--make-stream))
+      (rexel--open-stream "hello")
+      (rexel-test--native-event calls 'closed reason)
+      (should (equal (car calls) '(ws "hello")))
+      (should-not (rexel--stream-native rexel--stream))
+      (should (eq rexel--data-state 'welcome)))
+    ;; What Emacs cannot reach either ends the stream.
+    (setq rexel--stream (rexel--make-stream))
+    (rexel--open-stream "hello")
+    (cl-letf (((symbol-function 'rexel--open-ws-stream)
+               (lambda (_hello) (error "No such socket"))))
+      (rexel-test--native-event calls 'closed '(connect "FileNotFound")))
+    (should (eq rexel--data-state 'closed))
+    ;; A RESUME is not sent again: its stream is the module's.
+    (setq rexel--data-state 'live rexel--stream (rexel--make-stream))
+    (rexel--open-stream "hello")
+    (setq calls nil)
+    (rexel--on-data-close (current-buffer) rexel--stream)
+    (rexel-test--native-event calls 'closed '(connect "ConnectionRefused"))
+    (should-not (assq 'ws calls))
+    (should (eq rexel--data-state 'closed))))
+
+(ert-deftest rexel-test-native-stream-goes-live ()
+  (rexel-test--with-native-streams calls
+    (cl-letf (((symbol-function 'ghostel-set-size)
+               (lambda (size) (push (list 'size size) calls))))
+      (rexel--open-stream "hello")
+      (rexel-test--native-event calls 'open (rexel-test--welcome (make-string 16 ?t)))
+      (should (eq rexel--data-state 'snapshot))
+      (should (equal (car calls) '(accept "\e_rex1;258;")))
+      (should (equal (make-string 16 ?t) (rexel--stream-token rexel--stream)))
+      (rexel-test--native-event calls 'snapshot)
+      (should (eq rexel--data-state 'live))
+      (should (equal (car calls) '(status nil)))
+      (rexel-test--native-event calls 'message
+                                "{\"type\":\"resize\",\"cols\":100,\"rows\":30}")
+      (should (equal (car calls) '(size (100 . 30)))))))
+
+(ert-deftest rexel-test-native-stream-resumes ()
+  (rexel-test--with-native-streams calls
+    (rexel--open-stream "hello")
+    (rexel-test--native-event calls 'open (rexel-test--welcome (make-string 16 ?t)))
+    (rexel-test--native-event calls 'snapshot)
+    (setq rexel-test--native-received 300)
+    (rexel-test--native-event calls 'closed '(eof))
+    (should (eq rexel--data-state 'welcome))
+    (pcase-let ((`(open ,_ ,_ ,_ ,hello ,_ . ,keys) (car calls)))
+      (should (equal hello (concat (unibyte-string 2) (make-string 16 ?t)
+                                   (unibyte-string 44 1 0 0 0 0 0 0))))
+      (should (plist-get keys :resume)))
+    (rexel-test--native-event calls 'open (rexel-test--welcome (make-string 16 ?u)))
+    (should (eq rexel--data-state 'live))
+    (should (equal (make-string 16 ?u) (rexel--stream-token rexel--stream)))
+    ;; The stream keeps its marker; what the server dropped meanwhile goes.
+    (should (equal (seq-take calls 2) '((status prune) (accept nil))))
+    ;; A connection that drops before its WELCOME ends the stream.
+    (rexel-test--native-event calls 'closed '(error "ConnectionResetByPeer"))
+    (rexel-test--native-event calls 'closed '(connect "ConnectionRefused"))
+    (should (eq rexel--data-state 'closed))
+    (should-not rexel--stream)))
+
+(ert-deftest rexel-test-native-stream-resumes-its-snapshot ()
+  (rexel-test--with-native-streams calls
+    (rexel--open-stream "hello")
+    (rexel-test--native-event calls 'open (rexel-test--welcome (make-string 16 ?t)))
+    (rexel-test--native-event calls 'closed '(eof))
+    (should (plist-get (nthcdr 6 (car calls)) :resume))
+    (rexel-test--native-event calls 'open (rexel-test--welcome (make-string 16 ?u)))
+    (should (eq rexel--data-state 'snapshot))
+    (should (equal (rexel-test--native-accepts calls) '("\e_rex1;258;" nil)))
+    (should-not (assq 'status calls))
+    (rexel-test--native-event calls 'snapshot)
+    (should (eq rexel--data-state 'live))))
+
+(ert-deftest rexel-test-native-stream-goes-on-when-a-request-fails ()
+  "A resumed stream is accepted before the requests that can signal."
+  (rexel-test--with-native-streams calls
+    (rexel--open-stream "hello")
+    (rexel-test--native-event calls 'open (rexel-test--welcome (make-string 16 ?t)))
+    (rexel-test--native-event calls 'snapshot)
+    (rexel-test--native-event calls 'closed '(eof))
+    (cl-letf (((symbol-function 'rexel--sync-size)
+               (lambda (&rest _) (error "Stalled"))))
+      (should-error
+       (rexel-test--native-event calls 'open
+                                 (rexel-test--welcome (make-string 16 ?u)))))
+    (should (equal (rexel-test--native-accepts calls) '("\e_rex1;258;" nil)))
+    (should (eq rexel--data-state 'live))))
+
+(ert-deftest rexel-test-native-stream-stays-native-when-resumed ()
+  "A stream ghostel read is not resumed where only Emacs can read it."
+  (rexel-test--with-native-streams calls
+    (rexel--open-stream "hello")
+    (rexel-test--native-event calls 'open (rexel-test--welcome (make-string 16 ?t)))
+    (rexel-test--native-event calls 'snapshot)
+    (setf (rexel--conn-endpoint rexel--conn) "https://rex.example")
+    (rexel-test--native-event calls 'closed '(eof))
+    (should-not (assq 'ws calls))
+    (should (eq rexel--data-state 'closed))))
+
+(ert-deftest rexel-test-native-stream-ends-when-invalid ()
+  (rexel-test--with-native-streams calls
+    (let (written)
+      (cl-letf (((symbol-function 'ghostel-write-output)
+                 (lambda (text &rest _) (push text written))))
+        (rexel--open-stream "hello")
+        (rexel-test--native-event calls 'open (rexel-test--welcome (make-string 16 ?t)))
+        (rexel-test--native-event calls 'closed '(invalid "bad snapshot"))
+        (should (eq rexel--data-state 'closed))
+        (should (= 1 (length (seq-filter (lambda (call) (eq (car call) 'open))
+                                         calls))))
+        (should (string-match-p "bad snapshot" (car written)))))))
+
+(ert-deftest rexel-test-native-stream-refused-resume-restarts ()
+  (rexel-test--with-native-streams calls
+    (let (written)
+      (cl-letf (((symbol-function 'ghostel-write-output)
+                 (lambda (text &rest _) (push text written))))
+        (rexel--open-stream "hello")
+        (rexel-test--native-event calls 'open (rexel-test--welcome (make-string 16 ?t)))
+        (rexel-test--native-event calls 'snapshot)
+        (rexel-test--native-event calls 'closed '(eof))
+        (rexel-test--native-event calls 'open (unibyte-string #x82 3))
+        (should (eq rexel--data-state 'closed))
+        (should (equal (car calls) '(close)))
+        (should (string-match-p "resume refused, reason 3" (car written)))))))
+
+(ert-deftest rexel-test-native-stream-closes-what-it-does-not-accept ()
+  ;; ghostel reads nothing of a stream until it is accepted or closed.
+  (rexel-test--with-native-streams calls
+    (cl-letf (((symbol-function 'ghostel-write-output) #'ignore))
+      ;; A HELLO refused, refused once more, and an answer that is neither.
+      (dolist (answer (list (unibyte-string #x82 2) (unibyte-string #x82 2) "junk"))
+        (setq rexel--data-state 'welcome rexel--stream (rexel--make-stream))
+        (rexel--open-stream "hello")
+        (rexel-test--native-event calls 'open answer)
+        (should (equal (car calls) '(close)))
+        (should (eq rexel--data-state 'closed)))
+      (should-not (rexel-test--native-accepts calls)))))
+
+(ert-deftest rexel-test-native-stream-is-probed-when-typing ()
+  (rexel-test--with-native-streams calls
+    (let ((control (rexel-test--ws)))
+      (setf (rexel--conn-ws rexel--conn) control)
+      (unwind-protect
+          (cl-letf (((symbol-function 'websocket-send) #'ignore))
+            (rexel--open-stream "hello")
+            (rexel--pty-out "a")
+            (should-not (assq 'probe calls))
+            (rexel--pty-out "b")
+            (should (assq 'probe calls)))
+        (rexel-test--ws-delete control)))))
+
 (ert-deftest rexel-test-welcome-reject ()
   "A refused RESUME has the block streamed afresh, a repeated refused HELLO not."
   (rexel-test--with-fake-conn _sent

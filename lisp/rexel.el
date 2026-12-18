@@ -1523,8 +1523,11 @@ both newest first; TAIL is walked again once it holds NEED bytes.
 PENDING holds live bytes that may begin a control message.
 TOKEN is the reconnect token of the latest WELCOME, RECEIVED the number
 of stream bytes received over all connections, and RESUME the state to
-return to when a RESUME is welcomed."
-  ws marker snapshot tail (need 10) (pending "") token (received 0) resume)
+return to when a RESUME is welcomed.
+NATIVE is non-nil for a stream ghostel's module reads: it has no WS, and
+the module keeps what SNAPSHOT, TAIL, NEED, PENDING and RECEIVED hold."
+  ws marker snapshot tail (need 10) (pending "") token (received 0) resume
+  native)
 
 (defvar-local rexel--stream nil
   "This block's current `rexel--stream', or nil.")
@@ -2415,8 +2418,10 @@ Typing while a write is unanswered probes the block's connections."
     (setq rexel--out-pending (concat rexel--out-pending data))
     (when (eq rexel--out-inflight rexel--conn)
       (rexel--probe (rexel--conn-ws rexel--conn))
-      (when-let* ((ws (and rexel--stream (rexel--stream-ws rexel--stream))))
-        (rexel--probe ws)))
+      (cond ((null rexel--stream))
+            ((rexel--stream-native rexel--stream) (ghostel-stream-probe))
+            ((rexel--stream-ws rexel--stream)
+             (rexel--probe (rexel--stream-ws rexel--stream)))))
     (rexel--flush-out (current-buffer))))
 
 (defun rexel--flush-out (buf)
@@ -2570,8 +2575,96 @@ Return `welcome' for a WELCOME, a REJECT's reason code, or nil."
   (cond ((and (>= (length bytes) 32) (= (aref bytes 0) #x81)) 'welcome)
         ((and (>= (length bytes) 2) (= (aref bytes 0) #x82)) (aref bytes 1))))
 
+(defvar rexel--native-stream-error nil
+  "The last error that kept ghostel's module from reading a stream.")
+
 (defun rexel--open-stream (hello)
-  "Connect this buffer's stream to the data endpoint and send HELLO."
+  "Connect this buffer's stream to the data endpoint and send HELLO.
+ghostel's module reads the stream where it can.  A stream that is
+resumed stays with what read it so far, which has its state."
+  (let ((stream rexel--stream))
+    (unless (rexel--stream-resume stream)
+      (setf (rexel--stream-native stream)
+            (condition-case err
+                (rexel--open-native-stream hello)
+              (error
+               (unless (equal err rexel--native-stream-error)
+                 (setq rexel--native-stream-error err)
+                 (message "rexel: ghostel does not read the stream: %s"
+                          (error-message-string err)))
+               nil))))
+    (cond ((not (rexel--stream-native stream)) (rexel--open-ws-stream hello))
+          ((rexel--stream-resume stream)
+           (or (rexel--open-native-stream hello)
+               (error "No stream of ghostel to %s"
+                      (rexel--conn-endpoint rexel--conn)))))))
+
+(defun rexel--open-native-stream (hello)
+  "Have ghostel's module read this buffer's stream, and send HELLO.
+The module makes the connection and parses the output on a thread of
+its own.  Return nil for an https URL, which it cannot dial, for a server
+a command leads to, and for an ssh:// URL until ssh is ready."
+  (let* ((endpoint (rexel--conn-endpoint rexel--conn))
+         (url (and (rexel--network-endpoint-p endpoint)
+                   (url-generic-parse-url endpoint)))
+         (address (cond ((null url)
+                         (let ((socket (rexel--address endpoint)))
+                           (and (stringp socket) socket)))
+                        ((equal (url-type url) "http")
+                         (list 'tcp (string-trim (url-host url) "\\[" "\\]")
+                               (url-port url)))))
+         (ssh (and (rexel--ssh-endpoint-p endpoint) (rexel--ssh-get endpoint))))
+    (when address
+      (ghostel-open-stream
+       address
+       (concat (and url (url-filename url)) "/api/data")
+       "rex.data.terminal.v1" hello
+       (lambda (event data)
+         (rexel--unwatched
+          (lambda () (rexel--on-stream-event ssh hello event data))))
+       :host (unless url "rex")
+       :timeout rexel--connect-timeout
+       :keepalive rexel--keepalive-interval
+       :snapshot t
+       :resume (and (rexel--stream-resume rexel--stream) t))
+      t)))
+
+(defun rexel--on-stream-event (ssh hello event data)
+  "Handle EVENT with DATA of the connection ghostel reads for this buffer.
+They are as for the handler of `ghostel-open-stream'.  SSH is the forward
+the connection goes through, or nil, and HELLO what it was opened with."
+  (pcase event
+    ('open (rexel--on-welcome data))
+    ('snapshot
+     (setq rexel--data-state 'live)
+     (rexel--sync-theme)
+     (rexel--sync-size)
+     (rexel--fetch-status))
+    ('message (rexel--handle-message data))
+    ('closed
+     (pcase (car data)
+       ('invalid (rexel--end-stream (current-buffer)
+                                    (format "invalid stream: %s" (cadr data))))
+       ;; The module did not reach the server, so the HELLO is unsent:
+       ;; Emacs may reach it.
+       ((and (or 'connect 'handshake)
+             (guard (not (rexel--stream-resume rexel--stream))))
+        (setf (rexel--stream-native rexel--stream) nil)
+        (condition-case err
+            (rexel--open-ws-stream hello)
+          (error (rexel--data-failed (current-buffer)
+                                     (error-message-string err)))))
+       (reason
+        ;; ssh notices a dead peer only after 45 s, and takes the
+        ;; connections to a server that stopped.
+        (when (or (eq reason 'timeout)
+                  (and (memq reason '(eof error))
+                       (eq rexel--data-state 'welcome)))
+          (rexel--ssh-stale ssh))
+        (rexel--on-data-close (current-buffer) rexel--stream))))))
+
+(defun rexel--open-ws-stream (hello)
+  "Read this buffer's stream from a WebSocket of Emacs, and send HELLO."
   (let ((buf (current-buffer))
         (stream rexel--stream)
         closed)
@@ -2630,17 +2723,22 @@ Through ssh that waits until ssh is ready again."
       (condition-case nil
           (rexel--open-stream
            (concat "\x02" (rexel--stream-token s)
-                   (bindat-pack (bindat-type uintr 64) (rexel--stream-received s))))
+                   (bindat-pack (bindat-type uintr 64)
+                                (if (rexel--stream-native s)
+                                    (ghostel-stream-received)
+                                  (rexel--stream-received s)))))
         (error (rexel--on-data-close buf s))))))
 
 (defun rexel--close-stream ()
-  "Mark this buffer's stream closed and close its WebSocket.
+  "Mark this buffer's stream closed and close its connection.
 The stream is forgotten before the close, so that
 `rexel--on-data-close' ignores it."
   (setq rexel--data-state 'closed)
   (when-let* ((stream rexel--stream))
     (setq rexel--stream nil)
-    (ignore-errors (websocket-close (rexel--stream-ws stream)))))
+    (if (rexel--stream-native stream)
+        (ghostel-close-stream)
+      (ignore-errors (websocket-close (rexel--stream-ws stream))))))
 
 (defun rexel--data-failed (buf reason)
   "Close BUF's stream and report REASON."
@@ -2703,6 +2801,10 @@ ticket, and is tried once more with a new one."
        (if-let* ((state (rexel--stream-resume s)))
            (progn
              (setq rexel--data-state state)
+             ;; The stream keeps its marker.  It must go on whatever the
+             ;; requests after it do.
+             (when (rexel--stream-native s)
+               (ghostel-stream-accept))
              ;; What was asked for during the RESUME was not sent.
              (when (eq state 'live)
                (rexel--fetch-status 'prune)
@@ -2711,8 +2813,10 @@ ticket, and is tried once more with a new one."
          (setf (rexel--stream-marker s)
                (format "\e_rex1;%d;"
                        (bindat-unpack (bindat-type uintr 64) bytes 24)))
-         (setq rexel--data-state 'snapshot))
-       (when (> (length bytes) 32)
+         (setq rexel--data-state 'snapshot)
+         (when (rexel--stream-native s)
+           (ghostel-stream-accept (rexel--stream-marker s))))
+       (when (and (not (rexel--stream-native s)) (> (length bytes) 32))
          (rexel--on-data (current-buffer) s (substring bytes 32)))))
     ((and (pred integerp) reason)
      (cond
