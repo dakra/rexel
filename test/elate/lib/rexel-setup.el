@@ -697,14 +697,31 @@ window shows it."
   "Return non-nil when BUFFER's terminal has the size its windows give it."
   (equal (rexel-elate-size buffer) (rexel-elate-window-size buffer)))
 
+(defun rexel-elate--relay-process (endpoint)
+  "Return the process of the relay that listens for ENDPOINT."
+  (cond ((rexel--ssh-endpoint-p endpoint) (rexel-elate--ssh-process))
+        ((rexel--network-endpoint-p endpoint) (alist-get 'tcp rexel-elate--relays))
+        (t (alist-get 'unix rexel-elate--relays))))
+
 (defun rexel-elate-drop-connection (which)
   "Drop a connection of the block buffer as a dead network would.
-WHICH is `data' for its stream or `control' for its server connection."
+WHICH is `data' for its stream or `control' for its server connection.
+Emacs has no process for a stream ghostel reads: there the relay drops
+every connection but its oldest, the control connection of a server that
+was not redialled."
   (with-current-buffer (rexel-elate-block)
-    (delete-process
-     (websocket-conn (pcase which
-                       ('data (rexel--stream-ws rexel--stream))
-                       ('control (rexel--conn-ws rexel--conn)))))))
+    (if (and (eq which 'data) (rexel--stream-native rexel--stream))
+        (let* ((listener (number-to-string
+                          (process-id (rexel-elate--relay-process
+                                       (rexel--conn-endpoint rexel--conn)))))
+               (control (process-lines-ignore-status "pgrep" "-o" "-P" listener)))
+          (dolist (pid (process-lines-ignore-status "pgrep" "-P" listener))
+            (unless (member pid control)
+              (call-process "kill" nil nil nil "-KILL" pid))))
+      (delete-process
+       (websocket-conn (pcase which
+                         ('data (rexel--stream-ws rexel--stream))
+                         ('control (rexel--conn-ws rexel--conn))))))))
 
 (defun rexel-elate-drop-after-connect ()
   "Drop the control connection right after the next `data.connect' is sent.

@@ -386,18 +386,19 @@ Do nothing unless SSH is still its endpoint's forward."
   "Note on the connection PROCESS that it goes through ENDPOINT's forward."
   (process-put process :ssh (rexel--ssh-get endpoint)))
 
-(defun rexel--ssh-stale (process)
-  "Stop the ssh forward the connection PROCESS went through, if it still runs.
-It is left running while a connection through it is written to.
+(defun rexel--ssh-stale (through)
+  "Stop the ssh forward a connection went through, if it still runs.
+THROUGH is the connection's process, or the forward itself, or nil for
+none.  It is left running while a connection through it is written to.
 Without a forward, the way to the server is forgotten once no other
 connection uses it, and the next dial looks for the server again."
-  (let ((ssh (process-get process :ssh)))
+  (let ((ssh (if (processp through) (process-get through :ssh) through)))
     (when (and ssh (rexel--ssh-current-p ssh)
                (not (cl-some (lambda (other)
                                (and (eq ssh (process-get other :ssh))
                                     (process-live-p other)
                                     (if (rexel--ssh-command ssh)
-                                        (not (eq other process))
+                                        (not (eq other through))
                                       ;; The connections through a forward
                                       ;; share one link: the silence can be
                                       ;; that write's bytes going first.
