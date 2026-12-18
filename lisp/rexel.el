@@ -599,32 +599,122 @@ websocket.el for the handshake and framing."
 (defun rexel--ws-filter (process output)
   "Pass PROCESS OUTPUT to websocket.el once a whole frame is buffered.
 `websocket-outer-filter' copies all buffered input on every read, so
-a large frame arriving in many reads would cost quadratic time."
+a large frame arriving in many reads would cost quadratic time.
+A connection marked `:streaming' gets its payload as it arrives instead,
+and its reads are handled one after the other: a read that arrives
+while a handler of the connection runs waits for it to return."
   (process-put process :last-read (float-time))
-  (let* ((ws (process-get process :websocket))
-         (head (websocket-inflight-input ws))
-         (queued (cons output (process-get process :queued)))
-         (have (+ (length head) (apply #'+ (mapcar #'length queued))))
-         ;; Server frames are unmasked: 1 opcode byte, length, payload.
-         (need (and head (eq (websocket-ready-state ws) 'open)
-                    (catch 'websocket-incomplete-frame
-                      (let ((len (websocket-get-payload-len
-                                  (substring head 1 (min 10 (length head))))))
-                        (+ 1 (cdr len) (car len)))))))
-    (if (and need (< have need))
-        (process-put process :queued queued)
-      (process-put process :queued nil)
-      (condition-case err
-          ;; websocket.el answers a ping from here.
-          (rexel--watched-write
-           process nil
-           (lambda ()
-             (websocket-outer-filter ws (apply #'concat (nreverse queued)))))
-        ;; Errors matter only while the connection lives: a message handler
-        ;; can close WS while a ping waits behind the message, and a stalled
-        ;; pong deletes the process.
-        (error (when (process-live-p process)
-                 (signal (car err) (cdr err))))))))
+  (process-put process :queued (cons output (process-get process :queued)))
+  (let ((handling (process-get process :handling)))
+    ;; Emacs reads a connection again while one of its handlers waits
+    ;; for room in a socket.
+    (unless (and handling (process-get process :streaming))
+      (process-put process :handling t)
+      (unwind-protect
+          (while (rexel--ws-read process))
+        (process-put process :handling handling)))))
+
+(defun rexel--ws-read (process)
+  "Handle the reads queued for PROCESS.
+Return nil when none is left, or when they do not yet hold a whole frame
+of a connection that is not streaming."
+  (when-let* ((queued (process-get process :queued)))
+    (let ((ws (process-get process :websocket)))
+      (if (process-get process :streaming)
+          (progn
+            (process-put process :queued nil)
+            (rexel--ws-stream ws process (if (cdr queued)
+                                             (apply #'concat (nreverse queued))
+                                           (car queued)))
+            t)
+        (let* ((head (websocket-inflight-input ws))
+               (have (+ (length head) (apply #'+ (mapcar #'length queued))))
+               ;; Server frames are unmasked: 1 opcode byte, length, payload.
+               (need (and head (eq (websocket-ready-state ws) 'open)
+                          (catch 'websocket-incomplete-frame
+                            (let ((len (websocket-get-payload-len
+                                        (substring head 1 (min 10 (length head))))))
+                              (+ 1 (cdr len) (car len)))))))
+          (unless (and need (< have need))
+            (process-put process :queued nil)
+            (rexel--ws-frames ws process (apply #'concat (nreverse queued)))
+            t))))))
+
+(defun rexel--ws-frames (ws process frames)
+  "Have websocket.el read FRAMES, whole frames that PROCESS received for WS."
+  (condition-case err
+      ;; websocket.el answers a ping from here.
+      (rexel--watched-write process nil
+                            (lambda () (websocket-outer-filter ws frames)))
+    ;; Errors matter only while the connection lives: a message handler
+    ;; can close WS while a ping waits behind the message, and a stalled
+    ;; pong deletes the process.
+    (error (when (process-live-p process)
+             (signal (car err) (cdr err))))))
+
+(defun rexel--ws-stream (ws process output)
+  "Give the message handler of WS the binary payload in PROCESS OUTPUT.
+The payload of a frame goes to the handler as it arrives, in the pieces
+the reads cut it into, each as a frame of its own: for a connection
+whose messages are a stream of bytes.  An empty frame is passed on as
+one.  Every other frame is websocket.el's, whole: one that a read cuts
+ends the streaming, and `rexel--ws-read' collects it.
+`websocket-inflight-input' holds what the reads so far have of a frame
+header or of such a cut frame, and `:payload-left' of PROCESS how much
+of a frame's payload is still to come."
+  (let* ((held (websocket-inflight-input ws))
+         (data (if held (concat held output) output))
+         (len (length data))
+         (left (or (process-get process :payload-left) 0))
+         (pos 0)
+         (deliver
+          (lambda (payload)
+            (websocket-try-callback
+             'websocket-on-message 'on-message ws
+             (make-websocket-frame :opcode 'binary :payload payload
+                                   :completep t)))))
+    (setf (websocket-inflight-input ws) nil)
+    (unwind-protect
+        (catch 'cut
+          (while (and (< pos len) (process-live-p process))
+            (if (> left 0)
+                (let* ((n (min left (- len pos)))
+                       (payload (if (= n len) data (substring data pos (+ pos n)))))
+                  (setq left (- left n)
+                        pos (+ pos n))
+                  (funcall deliver payload))
+              (let* ((size (and (> (- len pos) 1) (logand 127 (aref data (1+ pos)))))
+                     (header (pcase size (126 4) (127 10) (_ 2))))
+                (when (< (- len pos) header)
+                  (throw 'cut nil))
+                (let ((masked (/= 0 (logand 128 (aref data (1+ pos)))))
+                      (payload (pcase size
+                                 (126 (logior (ash (aref data (+ pos 2)) 8)
+                                              (aref data (+ pos 3))))
+                                 (127 (let ((n 0))
+                                        (dotimes (i 8)
+                                          (setq n (logior (ash n 8)
+                                                          (aref data (+ pos 2 i)))))
+                                        n))
+                                 (_ size))))
+                  (if (and (memq (logand 15 (aref data pos)) '(0 2))
+                           (not masked))
+                      (progn
+                        (setq pos (+ pos header)
+                              left payload)
+                        (when (zerop payload)
+                          (funcall deliver "")))
+                    (let ((end (+ pos header payload (if masked 4 0))))
+                      (when (< len end)
+                        ;; The message handler asks for the payload again.
+                        (process-put process :streaming nil)
+                        (throw 'cut nil))
+                      (let ((frame (substring data pos end)))
+                        (setq pos end)
+                        (rexel--ws-frames ws process frame)))))))))
+      (process-put process :payload-left left)
+      (when (and (< pos len) (process-live-p process))
+        (setf (websocket-inflight-input ws) (substring data pos))))))
 
 (defun rexel--keepalive ()
   "Probe every connection silent for `rexel--keepalive-interval'.
@@ -2364,8 +2454,15 @@ Return `welcome' for a WELCOME, a REJECT's reason code, or nil."
     (setf (rexel--stream-ws stream)
           (rexel--open-data-ws
            "rex.data.terminal.v1" hello
-           (lambda (_ws frame)
-             (rexel--on-data buf stream (websocket-frame-payload frame)))
+           (lambda (ws frame)
+             (rexel--on-data buf stream (websocket-frame-payload frame))
+             ;; After its WELCOME the connection carries a stream of bytes,
+             ;; whatever the messages.
+             (when (and (buffer-live-p buf)
+                        (eq stream (buffer-local-value 'rexel--stream buf))
+                        (memq (buffer-local-value 'rexel--data-state buf)
+                              '(snapshot live)))
+               (process-put (websocket-conn ws) :streaming t)))
            (lambda (_ws) (rexel--on-data-close buf stream))))))
 
 (defun rexel--resume-stream ()
@@ -2573,10 +2670,13 @@ Signal an error on a record longer than `rexel--max-record-bytes'."
 (defconst rexel--max-message-bytes 65536
   "Longest stream control message held back waiting for its end.")
 
-(defun rexel--marker-prefix-length (data marker)
-  "Return how many trailing bytes of DATA are a proper prefix of MARKER."
-  (let ((k (min (1- (length marker)) (length data))))
-    (while (and (> k 0) (not (string-suffix-p (substring marker 0 k) data)))
+(defun rexel--marker-prefix-length (data marker &optional start)
+  "Return how many trailing bytes of DATA are a proper prefix of MARKER.
+Only the bytes from START on count."
+  (let* ((len (length data))
+         (k (min (1- (length marker)) (- len (or start 0)))))
+    (while (and (> k 0)
+                (not (eq t (compare-strings marker 0 k data (- len k) len))))
       (setq k (1- k)))
     k))
 
@@ -2594,9 +2694,12 @@ after `rexel--max-message-bytes' passes through as output."
     (while (< start len)
       (let ((pos (string-search marker data start)))
         (if (null pos)
-            (let ((keep (rexel--marker-prefix-length (substring data start) marker)))
+            (let ((keep (rexel--marker-prefix-length data marker start)))
               (when (< start (- len keep))
-                (push (substring data start (- len keep)) items))
+                (push (if (and (= start 0) (= keep 0))
+                          data
+                        (substring data start (- len keep)))
+                      items))
               (setq pending (substring data (- len keep))
                     start len))
           (when (< start pos)
@@ -2617,7 +2720,9 @@ after `rexel--max-message-bytes' passes through as output."
   "Feed stream BYTES to the terminal, applying embedded control messages."
   (pcase-let* ((s rexel--stream)
                (`(,items . ,pending)
-                (rexel--split-stream (concat (rexel--stream-pending s) bytes)
+                (rexel--split-stream (if (equal (rexel--stream-pending s) "")
+                                         bytes
+                                       (concat (rexel--stream-pending s) bytes))
                                      (rexel--stream-marker s))))
     (setf (rexel--stream-pending s) pending)
     (dolist (item items)

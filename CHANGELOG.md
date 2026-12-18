@@ -4,6 +4,12 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Changed
+- A lot of output in a block takes Emacs a fraction of the time: 4 MB
+  that kept a fresh Emacs busy for half a second, most of it collecting
+  garbage, take about 0.1 s.  A block's output goes to the terminal as
+  it arrives and is copied twice on the way, not 15 times.
+
 ## [0.8.0] — 2026-12-16
 
 ### Added

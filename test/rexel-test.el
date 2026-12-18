@@ -2053,6 +2053,243 @@ A record left by a program that ended does not count as a report."
           (should (= 1 messages)))
       (rexel-test--ws-delete ws))))
 
+(defun rexel-test--frame (opcode payload)
+  "Return a server frame of OPCODE with PAYLOAD, a unibyte string."
+  (let ((n (length payload)))
+    (concat (unibyte-string (logior #x80 opcode))
+            (cond ((< n 126) (unibyte-string n))
+                  ((< n 65536) (unibyte-string 126 (ash n -8) (logand n 255)))
+                  (t (apply #'unibyte-string 127
+                            (mapcar (lambda (i) (logand 255 (ash n (* -8 i))))
+                                    '(7 6 5 4 3 2 1 0)))))
+            payload)))
+
+(defun rexel-test--streamed (wire cut)
+  "Feed WIRE to a streaming connection in reads of CUT bytes.
+Return (PIECES . PONGS): the payloads the message handler got, and the
+payloads of the pongs websocket.el sent."
+  (let* ((ws (rexel-test--ws))
+         (process (websocket-conn ws))
+         pieces pongs)
+    (process-put process :streaming t)
+    ;; As a stream's handler does, ask for the payload as it arrives.
+    (setf (websocket-on-message ws)
+          (lambda (_ws frame)
+            (push (websocket-frame-payload frame) pieces)
+            (process-put process :streaming t)))
+    (unwind-protect
+        (cl-letf (((symbol-function 'websocket-send)
+                   (lambda (_ws frame)
+                     (push (websocket-frame-payload frame) pongs))))
+          (let ((pos 0))
+            (while (< pos (length wire))
+              (rexel--ws-filter process
+                                (substring wire pos (min (length wire) (+ pos cut))))
+              (setq pos (+ pos cut))))
+          (cons (nreverse pieces) (nreverse pongs)))
+      (rexel-test--ws-delete ws))))
+
+(ert-deftest rexel-test-ws-stream-passes-payload-as-it-arrives ()
+  (let* ((small "abc")
+         (medium (make-string 300 ?m))
+         (large (make-string 70000 ?L))
+         (key (unibyte-string 1 2 3 4))
+         (wire (concat (rexel-test--frame 2 small)
+                       (rexel-test--frame 2 medium)
+                       (rexel-test--frame 9 "ping")
+                       (rexel-test--frame 2 "")
+                       (rexel-test--frame 2 large)
+                       ;; A message in two fragments, a ping between them.
+                       (unibyte-string #x02 2 ?f ?r)
+                       (rexel-test--frame 9 "between")
+                       (unibyte-string #x80 2 ?a ?g)
+                       ;; A masked frame.
+                       (unibyte-string #x82 (logior #x80 4)) key
+                       (websocket-mask key "mask")))
+         (payload (concat small medium large "fragmask")))
+    ;; Reads of every small size cut each header at every byte.
+    (dolist (cut (append (number-sequence 1 12) '(127 4096 65536 100000)))
+      (pcase-let ((`(,pieces . ,pongs) (rexel-test--streamed wire cut)))
+        (should (equal payload (apply #'concat pieces)))
+        ;; The empty message arrives as one, and no piece of another is empty.
+        (should (= 1 (seq-count (lambda (piece) (equal piece "")) pieces)))
+        (should (equal '("ping" "between") pongs))))
+    ;; Frames that arrive whole are passed on whole.
+    (let ((pieces (car (rexel-test--streamed wire 100000))))
+      (should (equal (list small medium "" large "fr" "ag" "mask") pieces)))))
+
+(ert-deftest rexel-test-ws-stream-does-not-wait-for-the-whole-frame ()
+  (let* ((ws (rexel-test--ws))
+         (process (websocket-conn ws))
+         (wire (rexel-test--frame 2 (make-string 70000 ?x)))
+         (middle (substring wire 5000 60000))
+         pieces)
+    (process-put process :streaming t)
+    (setf (websocket-on-message ws)
+          (lambda (_ws frame) (push (websocket-frame-payload frame) pieces)))
+    (unwind-protect
+        (progn
+          ;; The header is 10 bytes.
+          (rexel--ws-filter process (substring wire 0 5000))
+          (should (equal (list (make-string 4990 ?x)) pieces))
+          ;; A read that is all payload is passed on as it is.
+          (rexel--ws-filter process middle)
+          (should (eq middle (car pieces)))
+          (rexel--ws-filter process (substring wire 60000))
+          (should (equal '(10010 55000 4990) (mapcar #'length pieces))))
+      (rexel-test--ws-delete ws))))
+
+(ert-deftest rexel-test-ws-stream-keeps-order-when-read-again ()
+  ;; A handler that waits for room in a socket has Emacs read the
+  ;; connection again.
+  (let* ((ws (rexel-test--ws))
+         (process (websocket-conn ws))
+         (a (make-string 10 ?a))
+         (b (make-string 100 ?b))
+         (c (make-string 20 ?c))
+         (wire (concat (rexel-test--frame 2 a) (rexel-test--frame 2 b)
+                       (rexel-test--frame 2 c)))
+         ;; The first read ends inside the second frame.
+         (cut (+ 2 10 2 50))
+         again pieces)
+    (process-put process :streaming t)
+    (setf (websocket-on-message ws)
+          (lambda (_ws frame)
+            (push (websocket-frame-payload frame) pieces)
+            (unless again
+              (setq again t)
+              (rexel--ws-filter process (substring wire cut (+ cut 30)))
+              (rexel--ws-filter process (substring wire (+ cut 30))))))
+    (unwind-protect
+        (progn
+          (rexel--ws-filter process (substring wire 0 cut))
+          (should (equal (concat a b c) (apply #'concat (reverse pieces))))
+          (should-not (websocket-inflight-input ws))
+          (should (= 0 (process-get process :payload-left)))
+          (should-not (process-get process :queued)))
+      (rexel-test--ws-delete ws))))
+
+(ert-deftest rexel-test-ws-stream-starts-with-the-reads-held-back ()
+  ;; Two reads arrive inside the handler of the WELCOME.  The first is
+  ;; held back as part of a frame; the second comes after the handler
+  ;; asked for the payload as it arrives.
+  (let* ((ws (rexel-test--ws))
+         (process (websocket-conn ws))
+         (welcome (make-string 32 ?w))
+         (snapshot (make-string 300 ?s))
+         (wire (concat (rexel-test--frame 2 welcome)
+                       (rexel-test--frame 2 snapshot)))
+         (first t)
+         running overlapped pieces)
+    (setf (websocket-on-message ws)
+          (lambda (_ws frame)
+            (when running
+              (setq overlapped t))
+            (setq running t)
+            (push (websocket-frame-payload frame) pieces)
+            (let ((welcomed first))
+              (setq first nil)
+              (when welcomed
+                (rexel--ws-filter process (substring wire 134 234)))
+              (process-put process :streaming t)
+              (when welcomed
+                (rexel--ws-filter process (substring wire 234 300))))
+            (setq running nil)))
+    (unwind-protect
+        (progn
+          ;; The WELCOME's frame is 34 bytes, the next header 4.
+          (rexel--ws-filter process (substring wire 0 134))
+          (should (equal '(262 32) (mapcar #'length pieces)))
+          (should-not overlapped)
+          (should-not (process-get process :queued))
+          (rexel--ws-filter process (substring wire 300))
+          (should (equal (concat welcome snapshot)
+                         (apply #'concat (reverse pieces)))))
+      (rexel-test--ws-delete ws))))
+
+(ert-deftest rexel-test-stream-asks-for-its-payload-after-the-welcome ()
+  (let ((ws (rexel-test--ws))
+        handler)
+    (unwind-protect
+        (with-temp-buffer
+          (cl-letf (((symbol-function 'rexel--open-data-ws)
+                     (lambda (_protocol _hello on-message &rest _)
+                       (setq handler on-message)
+                       ws)))
+            (setq rexel--data-state 'welcome rexel--stream (rexel--make-stream))
+            (rexel--open-stream "hello"))
+          (let ((process (websocket-conn ws))
+                (receive (lambda (bytes)
+                           (funcall handler ws
+                                    (make-websocket-frame
+                                     :opcode 'binary :payload bytes
+                                     :completep t)))))
+            (should-not (process-get process :streaming))
+            (funcall receive (rexel-test--welcome (make-string 16 ?t)))
+            (should (eq rexel--data-state 'snapshot))
+            (should (process-get process :streaming))
+            ;; The connection of a stream the buffer has replaced stays as
+            ;; it is.
+            (process-put process :streaming nil)
+            (setq rexel--stream (rexel--make-stream))
+            (funcall receive "x")
+            (should-not (process-get process :streaming))))
+      (rexel-test--ws-delete ws))))
+
+(ert-deftest rexel-test-ws-stream-keeps-the-read-after-an-error ()
+  (let* ((ws (rexel-test--ws))
+         (process (websocket-conn ws))
+         pieces)
+    (process-put process :streaming t)
+    (setf (websocket-on-message ws)
+          (lambda (_ws frame) (push (websocket-frame-payload frame) pieces)))
+    (unwind-protect
+        (progn
+          (cl-letf (((symbol-function 'websocket-send)
+                     (lambda (&rest _) (error "No pong"))))
+            (should-error
+             (rexel--ws-filter process (concat (rexel-test--frame 2 "before")
+                                               (rexel-test--frame 9 "ping")
+                                               (rexel-test--frame 2 "after")))))
+          (should (equal '("before") pieces))
+          (rexel--ws-filter process (rexel-test--frame 2 "next"))
+          (should (equal '("next" "after" "before") pieces)))
+      (rexel-test--ws-delete ws))))
+
+(ert-deftest rexel-test-ws-stream-leaves-a-cut-frame-to-websocket ()
+  ;; A text frame is not the stream's: cut by a read, it is collected whole.
+  (let* ((ws (rexel-test--ws))
+         (process (websocket-conn ws))
+         (wire (rexel-test--frame 1 (make-string 300 ?t)))
+         texts)
+    (process-put process :streaming t)
+    (setf (websocket-on-message ws)
+          (lambda (_ws frame) (push (websocket-frame-payload frame) texts)))
+    (unwind-protect
+        (progn
+          (rexel--ws-filter process (substring wire 0 100))
+          (should-not (process-get process :streaming))
+          (should-not texts)
+          (rexel--ws-filter process (substring wire 100 200))
+          (rexel--ws-filter process (substring wire 200))
+          (should (equal (list (make-string 300 ?t)) texts)))
+      (rexel-test--ws-delete ws))))
+
+(ert-deftest rexel-test-ws-stream-stops-at-close ()
+  (let* ((ws (rexel-test--ws))
+         (process (websocket-conn ws))
+         (messages 0))
+    (process-put process :streaming t)
+    (setf (websocket-on-message ws) (lambda (&rest _) (cl-incf messages)))
+    (unwind-protect
+        (progn
+          (rexel--ws-filter process (concat (rexel-test--frame 2 "a")
+                                            (rexel-test--frame 8 "")
+                                            (rexel-test--frame 2 "b")))
+          (should (= 1 messages))
+          (should-not (process-live-p process)))
+      (rexel-test--ws-delete ws))))
+
 (defun rexel-test--ws (&optional state silence)
   "Return a WebSocket in STATE, by default `open', on a pipe process.
 The process was last read from SILENCE seconds ago, by default now."
