@@ -2602,17 +2602,23 @@ resumed stays with what read it so far, which has its state."
 (defun rexel--open-native-stream (hello)
   "Have ghostel's module read this buffer's stream, and send HELLO.
 The module makes the connection and parses the output on a thread of
-its own.  Return nil for an https URL, which it cannot dial, for a server
-a command leads to, and for an ssh:// URL until ssh is ready."
+its own.  Return nil for an https URL that is not a tailnet's, for a
+server a command leads to, and for an ssh:// URL until ssh is ready."
   (let* ((endpoint (rexel--conn-endpoint rexel--conn))
          (url (and (rexel--network-endpoint-p endpoint)
                    (url-generic-parse-url endpoint)))
+         (host (and url (string-trim (url-host url) "\\[" "\\]")))
          (address (cond ((null url)
                          (let ((socket (rexel--address endpoint)))
                            (and (stringp socket) socket)))
                         ((equal (url-type url) "http")
-                         (list 'tcp (string-trim (url-host url) "\\[" "\\]")
-                               (url-port url)))))
+                         (list 'tcp host (url-port url)))
+                        ;; The module's TLS takes a certificate signed by
+                        ;; any other certificate of a public authority, so
+                        ;; it is for a network that authenticates its
+                        ;; hosts.
+                        ((string-suffix-p ".ts.net" host t)
+                         (list 'tls host (url-port url)))))
          (ssh (and (rexel--ssh-endpoint-p endpoint) (rexel--ssh-get endpoint))))
     (when address
       (ghostel-open-stream
@@ -2646,7 +2652,7 @@ the connection goes through, or nil, and HELLO what it was opened with."
        ('invalid (rexel--end-stream (current-buffer)
                                     (format "invalid stream: %s" (cadr data))))
        ;; The module did not reach the server, so the HELLO is unsent:
-       ;; Emacs may reach it.
+       ;; Emacs may reach it, as with a certificate only it accepts.
        ((and (or 'connect 'handshake)
              (guard (not (rexel--stream-resume rexel--stream))))
         (setf (rexel--stream-native rexel--stream) nil)

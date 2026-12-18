@@ -299,6 +299,14 @@ and `rexel--open-ws-stream' is recorded too."
     (pcase-let ((`(open ,endpoint ,resource ,_ ,_ ,_ . ,keys) (car calls)))
       (should (equal endpoint '(tcp "::1" 7297)))
       (should (equal resource "/rex/api/data"))
+      (should-not (plist-get keys :host)))
+    ;; A server on a tailnet.
+    (setf (rexel--conn-endpoint rexel--conn) "https://Studio.tail1234.ts.net"
+          rexel--stream (rexel--make-stream))
+    (rexel--open-stream "hello")
+    (pcase-let ((`(open ,endpoint ,resource ,_ ,_ ,_ . ,keys) (car calls)))
+      (should (equal endpoint '(tls "studio.tail1234.ts.net" 443)))
+      (should (equal resource "/api/data"))
       (should-not (plist-get keys :host)))))
 
 (ert-deftest rexel-test-native-stream-goes-through-the-ssh-forward ()
@@ -343,16 +351,16 @@ and `rexel--open-ws-stream' is recorded too."
 
 (ert-deftest rexel-test-native-stream-falls-back-to-the-websocket ()
   (rexel-test--with-native-streams calls
-    ;; ghostel makes no TLS connection.
-    (setf (rexel--conn-endpoint rexel--conn) "https://rex.example")
-    (rexel--open-stream "hello")
-    (should (equal calls '((ws "hello"))))
-    (should-not (rexel--stream-native rexel--stream))
-    (should-not rexel--native-stream-error)
-    (setf (rexel--conn-endpoint rexel--conn) "npipe:////./pipe/rex")
-    (rexel--open-stream "pipe")
-    (should (equal (car calls) '(ws "pipe")))
-    (should-not rexel--native-stream-error)
+    ;; The module's TLS is for a tailnet, and it runs no command.
+    (dolist (endpoint '("https://rex.example" "https://ts.net.example:7297"
+                        "https://10.0.0.2:7297" "npipe:////./pipe/rex"))
+      (setf (rexel--conn-endpoint rexel--conn) endpoint
+            rexel--stream (rexel--make-stream))
+      (setq calls nil)
+      (rexel--open-stream "hello")
+      (should (equal calls '((ws "hello"))))
+      (should-not (rexel--stream-native rexel--stream))
+      (should-not rexel--native-stream-error))
     ;; A module without streams.
     (setf (rexel--conn-endpoint rexel--conn) "/run/rex.sock"
           rexel--stream (rexel--make-stream))
@@ -367,6 +375,7 @@ and `rexel--open-ws-stream' is recorded too."
   "Emacs sends the HELLO that the module could not."
   (rexel-test--with-native-streams calls
     (dolist (reason '((connect "AddressFamilyNotSupported")
+                      (connect "CertificateIssuerNotFound")
                       (handshake "NotUpgraded")))
       (setq rexel--data-state 'welcome rexel--stream (rexel--make-stream))
       (rexel--open-stream "hello")
@@ -460,13 +469,18 @@ and `rexel--open-ws-stream' is recorded too."
 (ert-deftest rexel-test-native-stream-stays-native-when-resumed ()
   "A stream ghostel read is not resumed where only Emacs can read it."
   (rexel-test--with-native-streams calls
-    (rexel--open-stream "hello")
-    (rexel-test--native-event calls 'open (rexel-test--welcome (make-string 16 ?t)))
-    (rexel-test--native-event calls 'snapshot)
-    (setf (rexel--conn-endpoint rexel--conn) "https://rex.example")
-    (rexel-test--native-event calls 'closed '(eof))
-    (should-not (assq 'ws calls))
-    (should (eq rexel--data-state 'closed))))
+    (let ((forward "/tmp/forward.sock"))
+      (cl-letf (((symbol-function 'rexel--ssh-address)
+                 ;; The forward is gone once the RESUME is to be sent.
+                 (lambda (_endpoint) (prog1 forward (setq forward nil))))
+                ((symbol-function 'rexel--ssh-get) #'ignore))
+        (rexel--open-stream "hello")
+        (rexel-test--native-event calls 'open (rexel-test--welcome (make-string 16 ?t)))
+        (rexel-test--native-event calls 'snapshot)
+        (setf (rexel--conn-endpoint rexel--conn) "ssh://host")
+        (rexel-test--native-event calls 'closed '(eof))
+        (should-not (assq 'ws calls))
+        (should (eq rexel--data-state 'closed))))))
 
 (ert-deftest rexel-test-native-stream-ends-when-invalid ()
   (rexel-test--with-native-streams calls
