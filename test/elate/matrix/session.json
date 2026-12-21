@@ -6,7 +6,8 @@
     "local": {"host": "local", "hostname": "this machine", "other": "unix", "dirfollows": "t", "dir": "\"/usr/share/\""},
     "unix": {"host": "unix", "hostname": "unix", "other": "local", "dirfollows": "nil", "dir": "nil"},
     "tcp": {"host": "tcp", "hostname": "tcp", "other": "local", "dirfollows": "nil", "dir": "nil"},
-    "ssh": {"host": "ssh", "hostname": "ssh", "other": "local", "dirfollows": "nil", "dir": "\"/ssh:rexel-elate:/usr/share/\""}
+    "ssh": {"host": "ssh", "hostname": "ssh", "other": "local", "dirfollows": "nil", "dir": "\"/ssh:rexel-elate:/usr/share/\""},
+    "pipe": {"host": "pipe", "hostname": "pipe", "other": "local", "dirfollows": "nil", "dir": "nil"}
   },
   "defaults": {"timeout": 15},
   "session": {"ui": "tty", "size": "120x36", "eval_file": ["../lib/rexel-setup.el"]},

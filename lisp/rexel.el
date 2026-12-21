@@ -51,8 +51,10 @@
 ;; Both connections are WebSockets, on a server's Unix socket or on its
 ;; network address, such as the one Rex's built-in Tailscale gives it.
 ;; A server at an ssh:// address is reached through ssh, which forwards
-;; its socket; that is in rexel-ssh.el.  Servers come from
-;; `rexel-program' and `rexel-hosts'.
+;; its socket; that is in rexel-ssh.el.  To a server on Windows, which
+;; listens on a named pipe, a connection is the standard streams of
+;; `rex __internal dial-stdio' instead, run here or over ssh.  Servers
+;; come from `rexel-program' and `rexel-hosts'.
 
 ;;; Code:
 
@@ -69,6 +71,7 @@
 
 (defvar ghostel-annotation-function)
 (defvar ghostel-buffer-name-function)
+(defvar w32-pipe-buffer-size)
 
 
 ;;; Customization
@@ -92,7 +95,7 @@ An address without a scheme is reached over https only.  A host alone,
 without port or path, is tried on its scheme's port, then on Rex's port
 7297.  An ssh:// address is reached through ssh, which has to log in
 without asking.  SOCKET is the server's socket on the host; without it,
-rex on the host tells the socket of the user's server.  An entry
+rex on the host tells where the user's server listens.  An entry
 replaces a host of the same label known to Rex."
   :type '(alist :key-type string
                 :value-type (choice string (repeat string))))
@@ -109,10 +112,10 @@ unless REX_AUTOSTART is off there.  `ask' asks first."
 (defcustom rexel-server-arguments nil
   "Arguments for the `rex server start' of `rexel-start-server'.
 Rex applies them only to a server it starts: one that runs keeps its
-settings until `rex server stop'.  On Windows rexel needs a TCP address
-of the server, as (\"--extra-listen\" \"http://127.0.0.1:7297\"
-\"--allow-anonymous\") gives it, and every program on this machine can
-then use the server."
+settings until `rex server stop'.  On Windows, (\"--extra-listen\"
+\"http://127.0.0.1:7297\" \"--allow-anonymous\") gives the server a TCP
+address, which saves rexel running rex for each connection to the named
+pipe.  Every program on this machine can then use the server."
   :type '(repeat string))
 
 (defcustom rexel-session-label-function nil
@@ -156,7 +159,8 @@ Without an entry, a TRAMP directory finds the server labelled with its
 host name, with that name in its network address, or at the ssh://
 address of the directory's user, host and port.  A directory over ssh
 with no such server uses the one at that ssh:// address.  The files of a
-server reached at an ssh:// address are under its /ssh: prefix."
+server reached at an ssh:// address are under its /ssh: prefix, unless it
+runs on Windows."
   :type '(alist :key-type (string :tag "Server label")
                 :value-type (string :tag "TRAMP prefix")))
 
@@ -314,10 +318,11 @@ A write gets this long plus the time its size takes; see
 
 HOST is the server's label, nil for this machine's server.
 ENDPOINTS are its addresses, each a Unix socket path, an http or https
-URL or an ssh:// URL.  ENDPOINT is the one that last answered, and
-UNTRIED are those left to try while a connection is being opened.
+URL, an ssh:// URL or the npipe: URL of a named pipe.  ENDPOINT is the one
+that last answered, and UNTRIED are those left to try while a connection
+is being opened.
 FORWARDING is the ssh:// endpoint whose forward the dial waits for, and
-FAILURE why ssh did not forward one, for the message that the server
+FAILURE why ssh or rex did not reach the server, for the message that it
 cannot be reached.
 
 CLIENT-ID is the client's ID from the welcome, or t if it had none, and
@@ -403,6 +408,21 @@ used for, see `rexel--connect-directory'."
   (let ((case-fold-search nil))
     (string-match-p "\\`https?://" endpoint)))
 
+(defun rexel--pipe-endpoint-p (endpoint)
+  "Return non-nil if ENDPOINT is the npipe: URL of a named pipe, as on Windows."
+  (and (stringp endpoint) (string-prefix-p "npipe:" endpoint)))
+
+(defun rexel--address (endpoint)
+  "Return what a connection to the server at ENDPOINT opens.
+It is a Unix socket path, an http or https URL, or a list, the command
+whose standard streams lead to the server.  It is nil for an ssh:// URL
+until ssh is ready, see `rexel--ssh-open'."
+  (cond ((rexel--ssh-endpoint-p endpoint) (rexel--ssh-address endpoint))
+        ((rexel--pipe-endpoint-p endpoint)
+         (list (or (rexel--program) rexel-program)
+               "__internal" "dial-stdio" "--autostart=false" "-S" endpoint))
+        (t endpoint)))
+
 (defun rexel--normalize-endpoint (address)
   "Return the server ADDRESS as a socket path or an http, https or ssh URL.
 A unix:// URL or an absolute file name gives the socket path; an
@@ -445,11 +465,12 @@ Emacs on Windows cannot."
 (defun rexel--endpoints (addresses)
   "Return the endpoints to try for the server ADDRESSES, in order.
 Unusable addresses and repeated endpoints are left out, and without
-`rexel--unix-sockets-p' socket paths and ssh:// URLs too."
+`rexel--unix-sockets-p' socket paths too."
   (delete-dups
    (mapcan #'rexel--with-default-port
            (seq-filter (lambda (endpoint)
                          (and endpoint (or (rexel--network-endpoint-p endpoint)
+                                           (rexel--ssh-endpoint-p endpoint)
                                            (rexel--unix-sockets-p))))
                        (mapcar #'rexel--normalize-endpoint addresses)))))
 
@@ -462,9 +483,9 @@ Unusable addresses and repeated endpoints are left out, and without
 
 (defun rexel--local-endpoint ()
   "Return the endpoint of this machine's server, or nil when it has none.
-It is the server's Unix socket when that accepts connections, and
-without `rexel--unix-sockets-p' the address of a TCP listener of the
-server, which on Windows listens on a named pipe."
+It is the server's Unix socket when that accepts connections.  Without
+`rexel--unix-sockets-p' it is the address of a TCP listener that admits
+Emacs, else the named pipe the server listens on, as on Windows."
   (let* ((status (rexel--rex-json "server" "status" "--json"))
          (endpoint (alist-get 'endpoint status))
          (socket (cond ((and endpoint (string-prefix-p "unix://" endpoint))
@@ -474,17 +495,20 @@ server, which on Windows listens on a named pipe."
                        (t "/run/rex/server.sock"))))
     (if (rexel--unix-sockets-p)
         (and (rexel--socket-live-p socket) socket)
-      (when-let* ((tcp (seq-find (lambda (listener)
-                                   (equal (alist-get 'transport listener) "tcp"))
-                                 (alist-get 'listeners status)))
-                  (address (car (append (alist-get 'addresses tcp) nil))))
-        (concat "http://" address)))))
+      (if-let* ((tcp (seq-find (lambda (listener)
+                                 (and (equal (alist-get 'transport listener) "tcp")
+                                      (equal (alist-get 'admission listener) "anonymous")))
+                               (alist-get 'listeners status)))
+                (address (car (append (alist-get 'addresses tcp) nil))))
+          (concat "http://" address)
+        (and (rexel--pipe-endpoint-p endpoint) endpoint)))))
 
 (defun rexel--hosts ()
   "Return the servers to attach to as (LABEL . ENDPOINTS) pairs.
 ENDPOINTS are Unix socket paths and http, https or ssh URLs, in the
-order to try them.  This machine's server has label nil and is listed when
-`rexel--local-endpoint' finds it.  Hosts without a usable address are left out."
+order to try them.  This machine's server has label nil, and is listed at
+the endpoint `rexel--local-endpoint' finds.  Hosts without a usable
+address are left out."
   (let* ((local (rexel--local-endpoint))
          (mine (mapcar (lambda (h)
                          (cons (car h) (rexel--endpoints (ensure-list (cdr h)))))
@@ -522,11 +546,54 @@ once."
       (error "Cannot connect to %s" endpoint))
     proc))
 
+(defun rexel--stderr-pipe (name on-line on-end)
+  "Return a pipe process NAME for the standard error of a command.
+ON-LINE is called with each line written to it that is not blank, and
+ON-END, a sentinel, when it ended."
+  (let* ((partial "")
+         (tell (lambda (line)
+                 (unless (string-blank-p line)
+                   (funcall on-line (string-trim line))))))
+    (make-pipe-process
+     :name name :buffer nil :noquery t :coding 'utf-8
+     :filter (lambda (_ text)
+               (let ((lines (split-string (concat partial text) "\r?\n")))
+                 (setq partial (car (last lines)))
+                 (mapc tell (butlast lines))))
+     :sentinel (lambda (process change)
+                 (funcall tell (cl-shiftf partial ""))
+                 (funcall on-end process change)))))
+
+(defun rexel--open-command (name command)
+  "Return a process NAME running COMMAND, whose standard streams are a connection.
+Its property `:stderr' is the process of its standard error, `:error' the
+last line written there, and `:greeting' what it wrote before the server's
+answer, nil once that came."
+  (let* ((default-directory temporary-file-directory)
+         ;; It delays small reads, such as the echo of a key.
+         (process-adaptive-read-buffering nil)
+         process
+         (stderr (rexel--stderr-pipe (concat name " stderr")
+                                     (lambda (line) (process-put process :error line))
+                                     #'ignore))
+         ;; A pipe on Windows holds 4 KB otherwise, less than a message of an
+         ;; upload, and Emacs looks for room for the rest only every 20 ms.
+         (w32-pipe-buffer-size (* 256 1024)))
+    (condition-case err
+        (setq process (make-process :name name :command command :buffer nil
+                                    :connection-type 'pipe :coding 'binary
+                                    :noquery t :stderr stderr))
+      (error (delete-process stderr)
+             (signal (car err) (cdr err))))
+    (process-put process :stderr stderr)
+    (process-put process :greeting "")
+    process))
+
 (defun rexel--ws-open (endpoint path protocol on-open on-message on-close)
   "Open a WebSocket to PATH on the server at ENDPOINT asking for PROTOCOL.
-ENDPOINT is a Unix socket path, an http or https URL, or an ssh:// URL
-whose forward is ready.  ON-OPEN, ON-MESSAGE and ON-CLOSE are
-`websocket-open' callbacks.
+`rexel--address' tells what is opened for ENDPOINT; signal an error if
+it has nothing.  ON-OPEN, ON-MESSAGE and ON-CLOSE are `websocket-open'
+callbacks.
 `websocket-open' cannot dial a Unix socket and blocks until a network
 connection is open, so the connection is made here and handed to
 websocket.el for the handshake and framing."
@@ -535,17 +602,16 @@ websocket.el for the handshake and framing."
          (protocols (list protocol))
          (coding-system-for-read 'binary)
          (coding-system-for-write 'binary)
-         (network (rexel--network-endpoint-p endpoint))
-         (ssh (rexel--ssh-endpoint-p endpoint))
-         (conn (if network
-                   (rexel--open-network endpoint)
-                 (make-network-process
-                  :name (format "rexel %s" url) :buffer nil :family 'local
-                  :service (if ssh
-                               (or (rexel--ssh-local-socket endpoint)
-                                   (error "No ssh forward to %s" endpoint))
-                             endpoint)
-                  :coding 'binary)))
+         (address (or (rexel--address endpoint)
+                      (error "No ssh connection to %s" endpoint)))
+         (closed nil)
+         (name (format "rexel %s" url))
+         (conn (cond ((consp address) (rexel--open-command name address))
+                     ((rexel--network-endpoint-p address)
+                      (rexel--open-network address))
+                     (t (make-network-process
+                         :name name :buffer nil :family 'local
+                         :service address :coding 'binary))))
          (ws (websocket-inner-create
               :conn conn :url url :protocols protocols
               ;; websocket.el also calls this after a refused handshake.
@@ -553,14 +619,17 @@ websocket.el for the handshake and framing."
               :on-message (lambda (ws frame)
                             (rexel--unwatched
                              (lambda () (funcall on-message ws frame))))
-              :on-close on-close
+              ;; websocket.el can call this again for a process that ended.
+              :on-close (lambda (ws)
+                          (unless closed
+                            (setq closed t)
+                            (funcall on-close ws)))
               :on-error #'rexel--ws-error
               :accept-string (websocket-calculate-accept key)))
          (sentinel (websocket-sentinel url conn key protocols nil nil nil)))
     (process-put conn :websocket ws)
     (process-put conn :last-read (float-time))
-    (when ssh
-      (rexel--ssh-mark conn endpoint))
+    (rexel--ssh-mark conn endpoint)
     (unless (memq rexel--keepalive-timer timer-list)
       (setq rexel--keepalive-timer
             (run-at-time rexel--keepalive-interval nil #'rexel--keepalive)))
@@ -579,12 +648,25 @@ websocket.el for the handshake and framing."
                        (not (process-live-p process))
                        (not (equal change "deleted\n")))
               (rexel--ssh-stale process))
-            (funcall sentinel process change)))
+            (let ((stderr (process-get process :stderr)))
+              (if (and (eq (websocket-ready-state ws) 'connecting)
+                       (process-live-p stderr))
+                  ;; What a command wrote last can arrive after its end.
+                  (set-process-sentinel
+                   stderr
+                   (let ((flush (process-sentinel stderr)))
+                     (lambda (&rest args)
+                       (apply flush args)
+                       (funcall sentinel process change))))
+                ;; Its sentinel, run by this at the latest, has the last line.
+                (when (and stderr (not (process-live-p process)))
+                  (delete-process stderr))
+                (funcall sentinel process change)))))
     (set-process-query-on-exit-flag conn nil)
     (websocket-ensure-handshake url conn key protocols nil nil nil)
     ;; Emacs runs no sentinel for some failed connections, and a server
-    ;; may accept one and never answer.
-    (run-at-time rexel--connect-timeout nil
+    ;; may accept one and never answer.  A command can have to log in first.
+    (run-at-time (if (consp address) rexel--ssh-timeout rexel--connect-timeout) nil
                  (lambda ()
                    ;; Emacs waiting on something else leaves the answer unread.
                    (when (and (eq (websocket-ready-state ws) 'connecting)
@@ -593,7 +675,10 @@ websocket.el for the handshake and framing."
                    (when (and (eq (websocket-ready-state ws) 'connecting)
                               (process-live-p conn))
                      (rexel--ssh-stale conn)
-                     (delete-process conn))))
+                     (delete-process conn))
+                   (when (and (eq (websocket-ready-state ws) 'connecting)
+                              (process-live-p (process-get conn :stderr)))
+                     (delete-process (process-get conn :stderr)))))
     ws))
 
 (defun rexel--ws-filter (process output)
@@ -605,6 +690,12 @@ The reads of one marked `:in-order' are handled one after the other: a
 read that arrives while a handler of the connection runs waits for it to
 return.  A streaming connection needs that mark."
   (process-put process :last-read (float-time))
+  (when-let* ((greeting (process-get process :greeting)))
+    ;; The startup files of a host's login shell can print before rex runs.
+    (setq output (concat greeting output))
+    (let ((start (string-search "HTTP/1.1 " output)))
+      (process-put process :greeting (unless start output))
+      (setq output (substring output (or start (length output))))))
   (process-put process :queued (cons output (process-get process :queued)))
   (let ((handling (process-get process :handling)))
     ;; Emacs reads a connection again while one of its handlers waits
@@ -653,6 +744,11 @@ of a connection that is not streaming."
     (error (when (process-live-p process)
              (signal (car err) (cdr err))))))
 
+(defun rexel--ws-readable-p (process)
+  "Return non-nil unless the connection PROCESS was closed.
+A command can exit before Emacs has read all it wrote."
+  (or (process-live-p process) (eq (process-status process) 'exit)))
+
 (defun rexel--ws-stream (ws process output)
   "Give the message handler of WS the binary payload in PROCESS OUTPUT.
 The payload of a frame goes to the handler as it arrives, in the pieces
@@ -677,7 +773,7 @@ of a frame's payload is still to come."
     (setf (websocket-inflight-input ws) nil)
     (unwind-protect
         (catch 'cut
-          (while (and (< pos len) (process-live-p process))
+          (while (and (< pos len) (rexel--ws-readable-p process))
             (if (> left 0)
                 (let* ((n (min left (- len pos)))
                        (payload (if (= n len) data (substring data pos (+ pos n)))))
@@ -714,7 +810,7 @@ of a frame's payload is still to come."
                         (setq pos end)
                         (rexel--ws-frames ws process frame)))))))))
       (process-put process :payload-left left)
-      (when (and (< pos len) (process-live-p process))
+      (when (and (< pos len) (rexel--ws-readable-p process))
         (setf (websocket-inflight-input ws) (substring data pos))))))
 
 (defun rexel--keepalive ()
@@ -920,6 +1016,7 @@ HOST is a (LABEL . ENDPOINTS) pair as `rexel--hosts' returns them."
      (t
       (unless (seq-some (lambda (e) (or (rexel--network-endpoint-p e)
                                         (rexel--ssh-endpoint-p e)
+                                        (rexel--pipe-endpoint-p e)
                                         (file-exists-p e)))
                         endpoints)
         (user-error "Rex server socket %s does not exist" (car endpoints)))
@@ -935,7 +1032,7 @@ HOST is a (LABEL . ENDPOINTS) pair as `rexel--hosts' returns them."
   "Open CONN's control connection and send the hello.
 Try ENDPOINTS in order until a server answers one with a welcome.
 By default these are all of CONN's, the one that last answered first.
-An ssh:// endpoint is tried once ssh forwards it, see `rexel--dial-ssh'.
+An ssh:// endpoint is tried once ssh is ready, see `rexel--dial-ssh'.
 Signal the last error if none can be dialled."
   (let* ((last (rexel--conn-endpoint conn))
          (endpoints (or endpoints
@@ -945,7 +1042,7 @@ Signal the last error if none can be dialled."
     (while (and endpoints (not ws) (not forward))
       (let ((endpoint (pop endpoints)))
         (if (and (rexel--ssh-endpoint-p endpoint)
-                 (not (rexel--ssh-local-socket endpoint)))
+                 (not (rexel--ssh-address endpoint)))
             (setq forward endpoint)
           (condition-case e
               (setq ws (rexel--ws-open
@@ -957,6 +1054,8 @@ Signal the last error if none can be dialled."
                           (rexel--on-control-message conn (websocket-frame-text frame)))
                         (lambda (ws)
                           (when (eq ws (rexel--conn-ws conn))
+                            (when-let* ((why (process-get (websocket-conn ws) :error)))
+                              (setf (rexel--conn-failure conn) why))
                             (rexel--on-dial-close conn)))))
             (error (setq err e))))))
     (setf (rexel--conn-untried conn) endpoints)
@@ -965,8 +1064,8 @@ Signal the last error if none can be dialled."
           (t (signal (car err) (cdr err))))))
 
 (defun rexel--dial-ssh (conn endpoint)
-  "Dial the ssh:// ENDPOINT for CONN once ssh forwards it.
-Without the forward, dial the endpoints CONN has not tried yet."
+  "Dial the ssh:// ENDPOINT for CONN once ssh is ready.
+If ssh fails, dial the endpoints CONN has not tried yet."
   (setf (rexel--conn-forwarding conn) endpoint)
   (rexel--ssh-open
    endpoint
@@ -977,9 +1076,11 @@ Without the forward, dial the endpoints CONN has not tried yet."
            (progn
              (setf (rexel--conn-failure conn) failure)
              (rexel--on-dial-close conn))
-         (condition-case nil
+         (condition-case err
              (rexel--dial conn (cons endpoint (rexel--conn-untried conn)))
-           (error (rexel--on-control-close conn))))))))
+           (error
+            (setf (rexel--conn-failure conn) (error-message-string err))
+            (rexel--on-control-close conn))))))))
 
 (defun rexel--send-hello (conn)
   "Send the hello that opens CONN's control connection."
@@ -1186,17 +1287,17 @@ The server then ends this client at once; one whose connection drops stays
 attached to its sessions for a minute.  A connection being written to is left
 to drop, as the frame would wait behind that write.  The tunnel blocks of the
 port forwards are closed first: the server keeps those of a client that left.
-The ssh forwards stop once the server has closed their connections, or after
-`rexel--exit-timeout' seconds."
+The ssh forwards, and the commands that are connections, stop once the
+server has closed them, or after `rexel--exit-timeout' seconds."
   (ignore-errors (rexel--forwards-leave))
   (ignore-errors (rexel--destroy-held-sessions))
   (let ((end (+ (float-time) rexel--exit-timeout))
         forwarded)
     (dolist (conn rexel--conns)
       (when-let* ((process (ignore-errors (rexel--send-close conn)))
-                  ((process-get process :ssh)))
+                  ((or (process-get process :ssh) (process-get process :stderr))))
         (push process forwarded)))
-    ;; ssh passes the close frames on only while it runs.
+    ;; ssh and rex pass the close frames on only while they run.
     (while (and (seq-some #'process-live-p forwarded) (< (float-time) end))
       (accept-process-output nil 0.05)))
   (ignore-errors (rexel--ssh-close-all)))
@@ -2485,12 +2586,12 @@ The server continues from the first byte not yet received."
 
 (defun rexel--send-resume ()
   "Send this buffer's stream a RESUME on a new data connection.
-Through ssh that waits until ssh forwards the server again."
+Through ssh that waits until ssh is ready again."
   (let ((s rexel--stream)
         (buf (current-buffer))
         (endpoint (rexel--conn-endpoint rexel--conn)))
     (if (and (rexel--ssh-endpoint-p endpoint)
-             (not (rexel--ssh-local-socket endpoint)))
+             (not (rexel--ssh-address endpoint)))
         ;; Until the server notices the drop, it refuses a new stream of the
         ;; block.
         (rexel--ssh-open
@@ -3769,17 +3870,13 @@ block, are as for `rexel-create-session'.  Return nil."
 ;;;###autoload
 (defun rexel-start-server ()
   "Start this machine's Rex server, which keeps running after Emacs exits.
-It gets `rexel-server-arguments'.  Without `rexel--unix-sockets-p', signal
-an error when the server has no address Emacs can connect to."
+It gets `rexel-server-arguments'."
   (interactive)
   (let ((rex (or (rexel--program)
                  (user-error "Cannot find %s; see `rexel-program'" rexel-program))))
     (unless (zerop (apply #'call-process rex nil nil nil
                           "server" "start" rexel-server-arguments))
       (user-error "Could not start the Rex server"))
-    (unless (or (rexel--unix-sockets-p) (rexel--local-endpoint))
-      (user-error
-       "Emacs cannot connect to the Rex server; see `rexel-server-arguments'"))
     (message "Rex server running")))
 
 (defun rexel--autostart-server ()

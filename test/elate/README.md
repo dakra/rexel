@@ -66,32 +66,35 @@ everything after host discovery is rexel's own code.  The variants are these hos
 | `tcp` | a socat relay on `http://127.0.0.1:PORT` | a server on another machine |
 | `fallback` | a dead address, then the `tcp` relay | a host with several endpoints |
 | `ssh` | `ssh://rexel-elate`, through a stand-in for ssh | a server reached over ssh |
+| `pipe` | the same, through a stand-in for a host with Windows | a server reached by running `rex` there |
 | `tls` | `REXEL_ELATE_TAILNET` | a server on the tailnet |
 
 Emacs starts the relays, so a scenario can kill one, freeze its connections and start
 it again.  The `ssh` variant puts a stand-in for ssh first on `exec-path`: it forwards
 with a socat relay and runs the script that finds the server with this machine's
 `rex`.  rexel starts it, and a stopped relay makes it fail as an unreachable host
-does until the relay starts again.
+does until the relay starts again.  With the `pipe` variant the stand-in knows no `sh`
+and tells a named pipe as the server's address, so every connection runs
+`rex __internal dial-stdio`, inside a socat that a scenario can kill or freeze.
 
 ### Scenarios
 
 | Scenario | Variants | Groups |
 |---|---|---|
-| `session.json` | local, unix, tcp, ssh | `new-session`, `type`, `directory`, `rename`, `prefix-key`, `label-function`, `server-label`, `detach`, `attach`, `kill-buffer-keep`, `program-status`, `kill-buffer`, `host-prompt`, `attach-tabs`, `sync-picker`, `attach-again`, `attach-one-block-tab`, `detach-refresh`, `destroyed-elsewhere`, `no-server` |
-| `typing.json` | local, unix, tcp, fallback, ssh, tls | `echo`, `burst`, `edit`, `paste`, `unicode`, `interrupt`, `full-screen`, `keys`, `scrollback`, `copy-mode`, `flood`, `large-paste`, `bracketed-paste`, `zsh-paste` |
+| `session.json` | local, unix, tcp, ssh, pipe | `new-session`, `type`, `directory`, `rename`, `prefix-key`, `label-function`, `server-label`, `detach`, `attach`, `kill-buffer-keep`, `program-status`, `kill-buffer`, `host-prompt`, `attach-tabs`, `sync-picker`, `attach-again`, `attach-one-block-tab`, `detach-refresh`, `destroyed-elsewhere`, `no-server` |
+| `typing.json` | local, unix, tcp, fallback, ssh, pipe, tls | `echo`, `burst`, `edit`, `paste`, `unicode`, `interrupt`, `full-screen`, `keys`, `scrollback`, `copy-mode`, `flood`, `large-paste`, `bracketed-paste`, `zsh-paste` |
 | `project.json` | none, this machine's server | `rexel`, `again`, `new-tab`, `numbered`, `recent`, `attach`, `empty-session`, `last-block`, `last-block-reused`, `detached-block`, `project`, `project-new`, `project-kill-running`, `project-kill`, `project-kill-detached`, `project-kill-no-buffers`, `remote`, `remote-ssh`, `remote-unknown` |
 | `consult.json` | none, this machine's server | `project-new-name`, `project-pick`, `project-new-tab`, `project-attach`, `groups`, `session` |
 | `layout.json` | local, unix | `size`, `resize`, `resize-full-screen`, `taken-unfocused`, `taken-by-focus`, `taken-by-resize`, `taken-by-select`, `preview-takes-nothing`, `taken-by-click`, `taken-by-show`, `smallest-window`, `split-right`, `split-below`, `split-left`, `split-above`, `split`, `sync-layout`, `new-tab`, `sync-tab`, `close-block`, `exit` |
-| `reconnect.json` | unix, tcp, ssh | `stream-drop`, `control-drop`, `status-gone`, `write-in-flight`, `upload-redial`, `relay-restart`, `half-open`, `upload-stall`, `upload-cut`, `lost-connect`, `refused-hello`, `attach-hold`, `upload-while-attaching`, `detach-while-attaching` |
-| `upload.json` | unix, tcp, ssh, tls | `upload-file`, `several`, `empty`, `boundaries`, `symlink`, `names`, `compressed`, `dnd`, `drop`, `yank-media`, `dired`, `seventeen`, `remote-file`, `not-a-file`, `too-large`, `stays-usable`, `slow`, `file-changes`, `cancel`, `after-cancel`, `cancel-idle`, `two-blocks`, `kill-buffer` |
-| `download.json` | local, unix, tcp, ssh, tls | `download-file`, `overwrite`, `sizes`, `names`, `compressed`, `relative`, `complete`, `refusals`, `large`, `cancel`, `visit` |
-| `forward.json` | unix, tcp, ssh | `new-port`, `forward`, `transfer`, `several`, `target`, `close`, `link`, `click`, `port-closes`, `port-closes-options`, `forward-new-ports`, `reverse`, `reverse-transfer`, `reverse-target`, `redial`, `relay-restart`, `reverse-redial`, `reverse-close`, `detach`, `close-lost`, `detach-lost`, `move-tab`, `exit`, `kill-buffer` |
+| `reconnect.json` | unix, tcp, ssh, pipe | `stream-drop`, `control-drop`, `status-gone`, `write-in-flight`, `upload-redial`, `relay-restart`, `half-open`, `upload-stall`, `upload-cut`, `lost-connect`, `refused-hello`, `attach-hold`, `upload-while-attaching`, `detach-while-attaching` |
+| `upload.json` | unix, tcp, ssh, pipe, tls | `upload-file`, `several`, `empty`, `boundaries`, `symlink`, `names`, `compressed`, `dnd`, `drop`, `yank-media`, `dired`, `seventeen`, `remote-file`, `not-a-file`, `too-large`, `stays-usable`, `slow`, `file-changes`, `cancel`, `after-cancel`, `cancel-idle`, `two-blocks`, `kill-buffer` |
+| `download.json` | local, unix, tcp, ssh, pipe, tls | `download-file`, `overwrite`, `sizes`, `names`, `compressed`, `relative`, `complete`, `refusals`, `large`, `cancel`, `visit` |
+| `forward.json` | unix, tcp, ssh, pipe | `new-port`, `forward`, `transfer`, `several`, `target`, `close`, `link`, `click`, `port-closes`, `port-closes-options`, `forward-new-ports`, `reverse`, `reverse-transfer`, `reverse-target`, `redial`, `relay-restart`, `reverse-redial`, `reverse-close`, `detach`, `close-lost`, `detach-lost`, `move-tab`, `exit`, `kill-buffer` |
 | `socket.json` | unix, tcp, ssh | `to-socket`, `listen-socket`, `listen-port`, `reverse-to-socket`, `reverse-listen-socket`, `reverse-conflict`, `redial`, `close`, `stale`, `move-tab`, `detach`, `exit` |
 | `agent.json` | unix, tcp | `forward`, `again`, `redial`, `replaced`, `replace`, `close`, `detach`, `move`, `last-block` |
 | `open.json` | local, unix | `ask`, `decline`, `unasked`, `localhost`, `file`, `refused` |
 | `actions.json` | local, unix | `action`, `arguments`, `open`, `refuse`, `prompt`, `remove`, `request`, `request-unattached`, `request-refused`, `events`, `environment`, `redial`, `show-block` |
-| `list.json` | unix, tcp, ssh | `connect`, `subscribe`, `program-status`, `scope`, `closed`, `show-block`, `redial`, `once`, `create-tab`, `create-session`, `attach-session`, `detach`, `move-tab`, `detach-session`, `disconnect`, `disconnect-lost`, `disconnect-opening` |
+| `list.json` | unix, tcp, ssh, pipe | `connect`, `subscribe`, `program-status`, `scope`, `closed`, `show-block`, `redial`, `once`, `create-tab`, `create-session`, `attach-session`, `detach`, `move-tab`, `detach-session`, `disconnect`, `disconnect-lost`, `disconnect-opening` |
 | `local.json` | — | `directory`, `command-running`, `upload-file`, `remote-file`, `drop`, `yank-media`, `exec-shell`, `port-forward` |
 
 Each scenario's `comment` and its groups' comments say what is checked.

@@ -280,6 +280,19 @@ Without STATUS the connection just drops."
           (should-not (rexel--upload-temp (car rexel--uploads))))
       (delete-file file))))
 
+(ert-deftest rexel-test-upload-batch-over-commands ()
+  "A batch is smaller when each of its connections is an ssh login."
+  (let ((files (mapcar (lambda (_) (rexel-test--upload-file 10)) (number-sequence 1 10))))
+    (unwind-protect
+        (pcase-dolist (`(,address ,count) '(("/tmp/rex.sock" 10) (("ssh" "pc" "rex") 8)))
+          (rexel-test--with-uploads
+            (cl-letf (((symbol-function 'rexel--address) (lambda (_endpoint) address)))
+              (rexel--send-files files)
+              (rexel-test--run-upload-timers)
+              (should (= count (length rexel--uploads) (length sent)))
+              (should (= (- 10 count) (length rexel--upload-queue))))))
+      (mapc #'delete-file files))))
+
 (ert-deftest rexel-test-upload-sends-files-in-order ()
   "A file is sent once the one before it closed with status 1000."
   (let ((a (rexel-test--upload-file 10))
@@ -1117,6 +1130,9 @@ first."
     (should (= 1000 (rexel--close-status
                      (concat "HTTP/1.1 101 Switching Protocols\r\n"
                              "Upgrade: websocket\r\n\r\n"
+                             welcome (unibyte-string #x88 2 3 #xe8)))))
+    (should (= 1000 (rexel--close-status
+                     (concat "Welcome to pc\r\n\r\nHTTP/1.1 101 Switching Protocols\r\n\r\n"
                              welcome (unibyte-string #x88 2 3 #xe8)))))
     (should (= 1005 (rexel--close-status (unibyte-string #x88 0))))
     (should-not (rexel--close-status (concat welcome ping)))

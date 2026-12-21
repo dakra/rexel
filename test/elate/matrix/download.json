@@ -7,6 +7,7 @@
     "unix": {"host": "unix"},
     "tcp": {"host": "tcp"},
     "ssh": {"host": "ssh"},
+    "pipe": {"host": "pipe"},
     "tls": {"host": "tls"}
   },
   "defaults": {"timeout": 20},

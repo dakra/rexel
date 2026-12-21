@@ -172,21 +172,21 @@ It prints a greeting first, as a shell's startup files can.")
         (should (member "BatchMode=yes" args))
         (should (member "ControlPath=none" args)))
       (should (equal "700" (format "%o" (file-modes rexel--ssh-directory))))
-      (should-not (rexel--ssh-local-socket endpoint))
+      (should-not (rexel--ssh-address endpoint))
       ;; A second dial waits for the same ssh.
       (rexel--ssh-open endpoint (lambda (failure) (push (list failure) told)))
       (should (= 1 (length rexel-test--ssh-runs)))
       (rexel-test--ssh-listen endpoint)
       (should (rexel-test--until (lambda () (= 2 (length told)))))
       (should (equal '((nil) (nil)) told))
-      (should (equal socket (rexel--ssh-local-socket endpoint)))
+      (should (equal socket (rexel--ssh-address endpoint)))
       (rexel--ssh-open endpoint (lambda (failure) (push (list failure) told)))
       (should (rexel-test--until (lambda () (= 3 (length told)))))
       (should (= 1 (length rexel-test--ssh-runs)))
       ;; ssh ending forgets the forward.
       (delete-process (rexel--ssh-process (cdr (assoc endpoint rexel--ssh-forwards))))
       (should (rexel-test--until (lambda () (null rexel--ssh-forwards))))
-      (should-not (rexel--ssh-local-socket endpoint)))))
+      (should-not (rexel--ssh-address endpoint)))))
 
 (ert-deftest rexel-test-ssh-forward-output-not-read ()
   "Emacs does not read the standard output of a forwarding ssh."
@@ -250,7 +250,7 @@ It prints a greeting first, as a shell's startup files can.")
     (let (told)
       (rexel--ssh-open "ssh://devbox" (lambda (failure) (setq told (list failure))))
       (should (rexel-test--until (lambda () told)))
-      (should (equal '("the Rex server on devbox has no Unix socket") told))
+      (should (equal '("the Rex server on devbox has no Unix socket or named pipe") told))
       (should-not rexel--ssh-forwards))))
 
 (ert-deftest rexel-test-ssh-no-server ()
@@ -269,7 +269,8 @@ It prints a greeting first, as a shell's startup files can.")
             (cond ((member "-L" args) "sleep 30")
                   ((and (eq status 3) (string-suffix-p " start" (car (last args))))
                    rexel-test--status-script)
-                  (t (format "exit %d" status))))
+                  ((eq status 127) "exit 127")
+                  (t (format "echo rexel-status; exit %d" status))))
         (cl-letf (((symbol-function 'rexel--prompt-later) #'funcall)
                   ((symbol-function 'y-or-n-p)
                    (lambda (prompt) (push prompt asked) answer)))
@@ -358,9 +359,9 @@ It prints a greeting first, as a shell's startup files can.")
     (let ((endpoint "ssh://devbox/run/rex.sock"))
       (rexel--ssh-open endpoint #'ignore)
       (rexel-test--ssh-listen endpoint)
-      (should (rexel-test--until (lambda () (rexel--ssh-local-socket endpoint))))
+      (should (rexel-test--until (lambda () (rexel--ssh-address endpoint))))
       (delete-file (rexel--ssh-socket-file endpoint))
-      (should-not (rexel--ssh-local-socket endpoint))
+      (should-not (rexel--ssh-address endpoint))
       (should-not rexel--ssh-forwards))))
 
 (ert-deftest rexel-test-ssh-find-script ()
@@ -392,7 +393,7 @@ It prints a greeting first, as a shell's startup files can.")
                     (format "  *'server start'*) touch %s; echo started ;;\n" running)
                     "esac\n"))
           (set-file-modes rex #o755)
-          (should (equal 3 (car (funcall run))))
+          (should (equal '(3 . "\nrexel-status\n") (funcall run)))
           (let ((process-environment (cons "REX_AUTOSTART=0" process-environment)))
             (should (equal 4 (car (funcall run "start")))))
           (should-not (file-exists-p running))
@@ -413,7 +414,7 @@ It prints a greeting first, as a shell's startup files can.")
        :name "rexel-test-forward" :server t :family 'local
        :service (rexel--ssh-socket-file endpoint) :noquery t
        :log (lambda (_server client _message) (push client clients)))
-      (should (rexel-test--until (lambda () (rexel--ssh-local-socket endpoint))))
+      (should (rexel-test--until (lambda () (rexel--ssh-address endpoint))))
       (dolist (close (list #'websocket-close
                            (lambda (ws) (delete-process (websocket-conn ws)))))
         (setq clients nil)
@@ -433,7 +434,7 @@ It prints a greeting first, as a shell's startup files can.")
                                           #'ignore #'ignore #'ignore))
             (rexel--ssh-open endpoint #'ignore)
             (rexel-test--ssh-listen endpoint)
-            (should (rexel-test--until (lambda () (rexel--ssh-local-socket endpoint))))
+            (should (rexel-test--until (lambda () (rexel--ssh-address endpoint))))
             (setq ws (rexel--ws-open endpoint "/api/control" "p"
                                      #'ignore #'ignore #'ignore))
             (should (equal endpoint (rexel--ssh-endpoint (process-get (websocket-conn ws) :ssh))))
@@ -442,6 +443,283 @@ It prints a greeting first, as a shell's startup files can.")
             (should (rexel-test--until (lambda () (null rexel--ssh-forwards)))))
         (when ws
           (delete-process (websocket-conn ws)))))))
+
+
+;;; Connections that are a command
+
+(defconst rexel-test--pipe-status
+  "{\"endpoint\": \"npipe:////./pipe/rex-S-1\"}"
+  "The status of a server on Windows.")
+
+(defconst rexel-test--dial-script
+  (concat
+   ;; The request ends with an empty line.
+   "while IFS= read -r line; do case $line in \"$(printf '\\r')\"|'') break;; esac; done; "
+   "printf 'Welcome to pc\\r\\n\\r\\nHTTP/1.1 101 Switching Protocols\\r\\nUpgrade: websocket\\r\\n"
+   "Connection: Upgrade\\r\\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\\r\\n"
+   "Sec-WebSocket-Protocol: p\\r\\n\\r\\n\\201\\005hello'; exec sleep 30")
+  "A script that opens a WebSocket as rex's dial-stdio does, and says hello.
+A greeting of the login shell comes first.  It answers the key of
+RFC 6455's example.")
+
+(defmacro rexel-test--with-command (script &rest body)
+  "Run BODY with an ssh:// host whose connections run the shell SCRIPT.
+`endpoint' is its address."
+  (declare (indent 1))
+  `(rexel-test--with-ssh (lambda (_args) ,script)
+     (cl-letf (((symbol-function 'rexel--unix-sockets-p) #'ignore)
+               ((symbol-function 'websocket-genkey)
+                (lambda () "dGhlIHNhbXBsZSBub25jZQ==")))
+       (let ((endpoint "ssh://pc/run/rex.sock"))
+         (rexel--ssh-open endpoint #'ignore)
+         (unwind-protect
+             (progn ,@body)
+           (dolist (process (process-list))
+             (when (process-get process :stderr)
+               (delete-process process))))))))
+
+(ert-deftest rexel-test-ssh-named-pipe ()
+  "Connections to a server on a named pipe run rex on the host."
+  (rexel-test--with-ssh
+      (lambda (_args) (format "echo rexel-status; echo '%s'" rexel-test--pipe-status))
+    (let ((endpoint "ssh://me@pc:2222")
+          told)
+      (rexel--ssh-open endpoint (lambda (failure) (setq told (list failure))))
+      (should-not (rexel--ssh-address endpoint))
+      (should (rexel-test--until (lambda () told)))
+      (should (equal '(nil) told))
+      (should (= 1 (length rexel-test--ssh-runs)))
+      ;; TRAMP cannot use the shell of a host with Windows.
+      (should-not (rexel--ssh-endpoint-prefix endpoint))
+      (let ((command (rexel--ssh-address endpoint)))
+        (should (equal "ssh" (car command)))
+        (should (equal (list "ssh://me@pc:2222"
+                             (format "sh -c '%s' sh" rexel--ssh-dial-script))
+                       (cdr (member "--" command))))
+        (dolist (option '("BatchMode=yes" "ClearAllForwardings=yes" "RemoteCommand=none"
+                          "ControlPath=none"))
+          (should (member option command))))
+      (rexel--ssh-close endpoint)
+      (should-not (rexel--ssh-address endpoint)))))
+
+(ert-deftest rexel-test-ssh-without-sh ()
+  "On a host without sh, as Windows, rex runs by its name."
+  (pcase-dolist (`(,start ,answer ,rex ,failure ,commands)
+                 `((nil nil ,(format "echo hi; echo '%s'" rexel-test--pipe-status) nil
+                        ("rex __internal autostart-status --autostart=false 2>&1"))
+                   (t nil ,(format "echo '%s'" rexel-test--pipe-status) nil
+                      ("rex __internal autostart-status 2>&1"))
+                   (nil nil "echo 'Error: rex server is not running'; echo more; exit 1"
+                        "no Rex server runs on pc"
+                        ("rex __internal autostart-status --autostart=false 2>&1"))
+                   (ask t nil nil
+                        ("rex __internal autostart-status --autostart=false 2>&1"
+                         "rex __internal autostart-status 2>&1"))
+                   (nil nil "printf \"'rex' is not recognized,\\r\\nor batch file.\\r\\n\"; exit 1"
+                        "'rex' is not recognized,"
+                        ("rex __internal autostart-status --autostart=false 2>&1"))))
+    (let ((rexel-autostart-server start)
+          (endpoint "ssh://pc")
+          told)
+      (rexel-test--with-ssh
+          (lambda (args)
+            (let ((command (car (last args))))
+              (cond
+               ;; What cmd.exe makes of the script can exit with any status.
+               ((string-prefix-p "sh -c" command)
+                "echo \"'sh' is not recognized\" >&2; exit 3")
+               (rex)
+               ((string-search "--autostart=false" command)
+                "echo 'Error: rex server is not running'; exit 1")
+               (t (format "echo '%s'" rexel-test--pipe-status)))))
+        (cl-letf (((symbol-function 'rexel--prompt-later) #'funcall)
+                  ((symbol-function 'y-or-n-p) (lambda (_prompt) answer)))
+          (rexel--ssh-open endpoint (lambda (failure) (setq told (list failure))))
+          (should (rexel-test--until (lambda () told)))
+          (should (equal (list failure) told))
+          (should (equal commands
+                         (mapcar (lambda (args) (car (last args)))
+                                 (cdr (reverse rexel-test--ssh-runs)))))
+          (should (equal (unless failure "rex __internal dial-stdio --autostart=false")
+                         (car (last (rexel--ssh-address endpoint))))))))))
+
+(ert-deftest rexel-test-ssh-unreachable-host-is-asked-once ()
+  (rexel-test--with-ssh (lambda (_args) "echo 'ssh: no route' >&2; exit 255")
+    (let (told)
+      (rexel--ssh-open "ssh://pc" (lambda (failure) (setq told (list failure))))
+      (should (rexel-test--until (lambda () told)))
+      (should (equal '("ssh: no route") told))
+      (should (= 1 (length rexel-test--ssh-runs))))))
+
+(ert-deftest rexel-test-ssh-without-unix-sockets ()
+  "An Emacs without Unix sockets reaches a server's socket through rex."
+  (cl-letf (((symbol-function 'rexel--unix-sockets-p) #'ignore))
+    (rexel-test--with-ssh (lambda (_args) rexel-test--status-script)
+      (let (told)
+        (rexel--ssh-open "ssh://devbox" (lambda (failure) (setq told (list failure))))
+        (should (rexel-test--until (lambda () told)))
+        (should (equal '(nil) told))
+        (should (equal "/ssh:devbox:" (rexel--ssh-endpoint-prefix "ssh://devbox")))
+        (should (string-suffix-p " sh -S '/run/user/1000/rex/server x.sock'"
+                                 (car (last (rexel--ssh-address "ssh://devbox")))))))
+    ;; The command, run by the host's shell, hands rex the socket's path.
+    (rexel-test--with-ssh (lambda (_args) "exit 1")
+      (let* ((endpoint "ssh://devbox/run/it's%20$HOME.sock")
+             (dir (make-temp-file "rexel-test-rex" t))
+             (rex (expand-file-name "rex" dir)))
+        (unwind-protect
+            (progn
+              (with-temp-file rex
+                (insert "#!/bin/sh\nfor a in \"$@\"; do echo \"$a\"; done\n"))
+              (set-file-modes rex #o755)
+              (rexel--ssh-open endpoint #'ignore)
+              (should-not rexel-test--ssh-runs)
+              (let ((process-environment
+                     (cons (concat "PATH=" dir ":/usr/bin:/bin") process-environment)))
+                (with-temp-buffer
+                  (call-process "sh" nil t nil "-c"
+                                (car (last (rexel--ssh-address endpoint))))
+                  (should (equal (concat "__internal\ndial-stdio\n--autostart=false\n"
+                                         "-S\n/run/it's $HOME.sock\n")
+                                 (buffer-string))))))
+          (delete-directory dir t))))))
+
+(ert-deftest rexel-test-pipe-address ()
+  "This machine's server on a named pipe is reached through rex."
+  (cl-letf (((symbol-function 'rexel--program) (lambda () "c:/rex.exe")))
+    (should (equal '("c:/rex.exe" "__internal" "dial-stdio" "--autostart=false"
+                     "-S" "npipe:////./pipe/rex-S-1")
+                   (rexel--address "npipe:////./pipe/rex-S-1"))))
+  (should (equal "/run/rex.sock" (rexel--address "/run/rex.sock")))
+  (should-not (rexel--address "ssh://nowhere")))
+
+(ert-deftest rexel-test-command-carries-a-websocket ()
+  (rexel-test--with-command rexel-test--dial-script
+    (let* ((default-directory "/nonexistent/")
+           opened messages
+           (ws (rexel--ws-open endpoint "/api/control" "p"
+                               (lambda (_ws) (setq opened t))
+                               (lambda (_ws frame)
+                                 (push (websocket-frame-text frame) messages))
+                               #'ignore))
+           (process (websocket-conn ws)))
+      (should (rexel-test--until (lambda () messages)))
+      (should opened)
+      (should (equal '("hello") messages))
+      (should (eq (rexel--ssh-get endpoint) (process-get process :ssh)))
+      ;; Its end closes the WebSocket at once.
+      (let (closed)
+        (setf (websocket-on-close ws) (lambda (_ws) (setq closed t)))
+        (delete-process process)
+        (should closed)))))
+
+(ert-deftest rexel-test-command-failure-is-told ()
+  "The last line a command writes says why the server cannot be reached."
+  (pcase-dolist (`(,script ,timeout ,failure)
+                 '(("echo first >&2; exec 0<&- 1>&-; (sleep 0.2; echo last >&2) & exit 1"
+                    10 "last")
+                   ("printf 'no newline' >&2; exit 1" 10 "no newline")
+                   ;; A child of the command keeps its standard error open.
+                   ("echo held >&2; sleep 8 0<&- 1>&- & exit 1" 0.3 "held")
+                   ("echo 'slow login' >&2; exec sleep 30" 0.3 "slow login")))
+    (rexel-test--with-command script
+      (let ((rexel--ssh-timeout timeout)
+            (rexel--conns nil)
+            shown)
+        (cl-letf (((symbol-function 'message)
+                   (lambda (format &rest args)
+                     (when format (push (apply #'format-message format args) shown)))))
+          (rexel--connect (list "pc" endpoint) #'ignore)
+          (should (rexel-test--until
+                   (lambda ()
+                     (member (concat "rexel: cannot reach pc: " failure) shown))))
+          (should-not rexel--conns)
+          (should-not rexel--ssh-forwards))))))
+
+(ert-deftest rexel-test-command-refused-is-told-once ()
+  "A command that ends with its refusal closes its connection once."
+  (rexel-test--with-command
+      "printf 'HTTP/1.1 403 Forbidden\\r\\n\\r\\n'"
+    (let* ((rexel--conns nil)
+           states
+           (rexel-connection-functions
+            (list (lambda (_host state) (push state states)))))
+      (cl-letf (((symbol-function 'message) #'ignore))
+        (rexel--connect (list "pc" endpoint) #'ignore)
+        ;; Emacs is busy until the command has exited.
+        (call-process "sleep" nil nil nil "0.3")
+        (should (rexel-test--until (lambda () states)))
+        (let ((end (+ (float-time) 0.5)))
+          (while (< (float-time) end)
+            (accept-process-output nil 0.05)))
+        (should (equal '(closed) states))))))
+
+(ert-deftest rexel-test-command-that-cannot-start-is-told ()
+  (rexel-test--with-command "exit"
+    (let ((rexel--conns nil)
+          shown)
+      (cl-letf (((symbol-function 'rexel--open-command)
+                 (lambda (&rest _) (error "Searching for program: ssh")))
+                ((symbol-function 'message)
+                 (lambda (format &rest args)
+                   (when format (push (apply #'format-message format args) shown)))))
+        (rexel--ssh-close endpoint)
+        (rexel--connect (list "pc" endpoint) #'ignore)
+        (should (rexel-test--until
+                 (lambda ()
+                   (member "rexel: cannot reach pc: Searching for program: ssh"
+                           shown))))))))
+
+(ert-deftest rexel-test-command-output-is-read-at-once ()
+  (let ((process-adaptive-read-buffering t)
+        (before (process-list))
+        (seen 'unset))
+    (cl-letf (((symbol-function 'make-process)
+               (lambda (&rest _)
+                 (setq seen process-adaptive-read-buffering)
+                 (error "Stop"))))
+      (should-error (rexel--open-command "rexel-test" '("true"))))
+    (should-not seen)
+    (should (equal before (process-list)))))
+
+(ert-deftest rexel-test-command-pipe-holds-an-upload-message ()
+  (let (size)
+    (cl-letf (((symbol-function 'make-process)
+               (lambda (&rest _)
+                 (setq size (symbol-value 'w32-pipe-buffer-size))
+                 (error "Stop"))))
+      (should-error (rexel--open-command "rexel-test" '("true"))))
+    (should (> size (length (rexel--binary-frame
+                             (make-string rexel--upload-chunk-bytes ?x)))))))
+
+(ert-deftest rexel-test-command-is-forgotten-with-its-last-connection ()
+  "One failed connection of several does not lose the way to the server."
+  (rexel-test--with-command "exit 1"
+    (let ((one (make-pipe-process :name "rexel-test" :noquery t))
+          (two (make-pipe-process :name "rexel-test" :noquery t)))
+      (unwind-protect
+          (progn
+            (rexel--ssh-mark one endpoint)
+            (rexel--ssh-mark two endpoint)
+            (rexel--ssh-stale one)
+            (should (rexel--ssh-address endpoint))
+            (delete-process one)
+            (rexel--ssh-stale two)
+            (should-not (rexel--ssh-address endpoint)))
+        (mapc #'delete-process (list one two))))))
+
+(ert-deftest rexel-test-leave-servers-waits-for-a-command ()
+  "An exiting Emacs leaves rex the time to pass on the close frame."
+  (let* ((ws (rexel-test--ws))
+         (rexel--conns (list (rexel--make-conn :ws ws)))
+         (rexel--exit-timeout 0.2)
+         (start (float-time)))
+    (process-put (websocket-conn ws) :stderr t)
+    (unwind-protect
+        (cl-letf (((symbol-function 'process-send-string) #'ignore))
+          (rexel--leave-servers)
+          (should (<= 0.2 (- (float-time) start))))
+      (rexel-test--ws-delete ws))))
 
 
 ;;; Dialling
@@ -454,7 +732,7 @@ It prints a greeting first, as a shell's startup files can.")
     (rexel-test--with-dials dialled
       (cl-letf (((symbol-function 'rexel--ssh-open)
                  (lambda (endpoint callback) (push (cons endpoint callback) opened)))
-                ((symbol-function 'rexel--ssh-local-socket)
+                ((symbol-function 'rexel--ssh-address)
                  (lambda (endpoint) (and (member endpoint ready) "/tmp/forward.sock"))))
         (should (rexel--dial conn))
         (should-not dialled)
@@ -546,7 +824,7 @@ It prints a greeting first, as a shell's startup files can.")
   (rexel-test--with-fake-conn _sent
     (let (opened waiting closed (ready nil))
       (setf (rexel--conn-endpoint rexel--conn) "ssh://devbox")
-      (cl-letf (((symbol-function 'rexel--ssh-local-socket)
+      (cl-letf (((symbol-function 'rexel--ssh-address)
                  (lambda (_endpoint) ready))
                 ((symbol-function 'rexel--ssh-open)
                  (lambda (endpoint callback) (push (cons endpoint callback) waiting)))

@@ -139,10 +139,17 @@ over ssh, in =~/.local/bin=, or on macOS in the Rex app.  A SOCKET is used as it
 =/run/rex/server.sock= and a macOS one at
 =~/Library/Application Support/rex/server.sock=.
 
+The host can run Windows, with Microsoft's OpenSSH server, and so can this
+machine.  There is no socket to forward then, so each terminal, transfer
+and forwarded connection is an ssh of its own, which runs =rex= on the host
+and has to log in first.  =rex= has to be on the =PATH= on Windows, where
+its installer puts it.
+
 ssh runs without asking anything: the host's key has to be in
 =known_hosts=, and a key has to log in without a prompt, such as one
-your ssh agent holds.  It also opens the forwards your ssh configuration
-gives the host, such as =LocalForward=, and holds them while connected.
+your ssh agent holds.  An ssh that forwards the socket also opens the
+forwards your ssh configuration gives the host, such as =LocalForward=, and
+holds them while connected.
 
 ** Without =rex= on this machine
 
@@ -165,9 +172,13 @@ named =*rex:SESSION@HOST:TAB*=.
 
 ** Windows
 
-Rex on Windows listens on a named pipe, which Emacs cannot open, so rexel
-connects to a TCP address of this machine's server.  Have the server
-listen on one:
+Rex on Windows listens on a named pipe, which rexel reaches through
+=rexel-program=.  Hosts at =ssh://= addresses work as in [[*ssh][ssh]]; an entry of
+=rexel-hosts= that names a Unix socket is left out, as Emacs on Windows
+cannot connect to one.
+
+At the pipe, each connection runs a =rex= of its own.  A TCP address needs
+none, and rexel uses one if this machine's server has it:
 
 #+begin_src emacs-lisp
 (setq rexel-server-arguments
@@ -185,10 +196,6 @@ rex server install --user -- --extra-listen http://127.0.0.1:7297 --allow-anonym
 =--allow-anonymous= lets every program on the machine use the server, with
 your rights.  Use it on a machine you alone use, or reach the server over
 Tailscale as in [[*Without =rex= on this machine][Without =rex= on this machine]] instead.
-
-Emacs on Windows cannot connect to Unix sockets.  Rexel leaves out socket
-paths and =ssh://= addresses there, whose forward is a socket, so a TRAMP
-directory needs a known server, see [[*Other machines][Other machines]].
 
 * Sessions
 
@@ -335,7 +342,8 @@ that none of these matches:
 
 The buffers of such a server's blocks follow their shells' directories
 under the prefix, so =find-file= in one starts there.  So do those of a
-server at an =ssh://= address, under its =/ssh:= prefix.
+server at an =ssh://= address, under its =/ssh:= prefix, unless the host
+runs Windows: TRAMP needs a Unix shell.
 
 =project-kill-buffers= itself leaves the sessions alone: by default it
 kills no ghostel buffer.  Ghostel's README has the condition that makes
@@ -1060,8 +1068,9 @@ Rex streams each terminal to its clients as a libghostty snapshot followed
 by the raw PTY bytes.  Ghostel runs libghostty, so Rexel feeds that stream
 straight into a ghostel buffer's terminal engine instead of emulating a
 terminal of its own; keystrokes travel back over Rex's control API.  Both
-connections are WebSockets, on the server's Unix socket or its network
-address.
+connections are WebSockets, on the server's Unix socket, its network
+address or the standard streams of =rex __internal dial-stdio=, which
+leads to a named pipe.
 
 * Related packages
 

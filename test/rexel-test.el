@@ -312,12 +312,16 @@
       (delete-file local))))
 
 (ert-deftest rexel-test-hosts-tcp-listener ()
-  "Without Unix sockets, this machine's server is at its TCP listener."
+  "Without Unix sockets, this machine's server is at its TCP listener or its pipe."
   (let ((rexel-hosts nil)
         (listeners [((endpoint . "npipe:////./pipe/rex-S-1")
                      (transport . "named_pipe") (primary . t))
+                    ((endpoint . "http://192.168.1.20:7297")
+                     (addresses . ["192.168.1.20:7297"]) (transport . "tcp")
+                     (admission . "paired_device"))
                     ((endpoint . "http://127.0.0.1:0")
-                     (addresses . ["127.0.0.1:7297"]) (transport . "tcp"))]))
+                     (addresses . ["127.0.0.1:7297"]) (transport . "tcp")
+                     (admission . "anonymous"))]))
     (cl-letf (((symbol-function 'rexel--unix-sockets-p) #'ignore)
               ((symbol-function 'rexel--rex-json)
                (lambda (&rest args)
@@ -330,8 +334,8 @@
       (cl-letf (((symbol-function 'rexel--unix-sockets-p) (lambda () t))
                 ((symbol-function 'rexel--socket-live-p) #'ignore))
         (should-not (rexel--hosts)))
-      (setq listeners (seq-take listeners 1))
-      (should-not (rexel--hosts)))))
+      (setq listeners (seq-take listeners 2))
+      (should (equal '((nil "npipe:////./pipe/rex-S-1")) (rexel--hosts))))))
 
 (ert-deftest rexel-test-normalize-endpoint ()
   (pcase-dolist (`(,address ,endpoint)
@@ -366,12 +370,12 @@
     (should-not (rexel--network-endpoint-p "HTTPS://h"))))
 
 (ert-deftest rexel-test-endpoints-without-unix-sockets ()
-  "Without Unix sockets, as on Windows, socket and ssh addresses are left out."
+  "Without Unix sockets, as on Windows, socket addresses are left out."
   (cl-letf (((symbol-function 'rexel--unix-sockets-p) #'ignore))
-    (should (equal '("https://studio.ts.net" "https://studio.ts.net:7297")
+    (should (equal '("ssh://studio" "https://studio.ts.net" "https://studio.ts.net:7297")
                    (rexel--endpoints '("unix:///tmp/rex.sock" "/tmp/rex.sock"
-                                       "ssh://studio" "studio.ts.net"))))
-    (should-not (rexel--ssh-tramp-endpoint "/ssh:devbox:/srv/"))))
+                                       "npipe:////./pipe/rex-S-1"
+                                       "ssh://studio" "studio.ts.net"))))))
 
 (ert-deftest rexel-test-endpoints-add-default-port ()
   (pcase-dolist (`(,addresses . ,endpoints)
@@ -398,16 +402,20 @@
 Each dial pushes (ENDPOINT WS ON-OPEN ON-CLOSE); the endpoint \"dead\"
 signals.  `rexel--on-control-close' sets the variable `closed'."
   (declare (indent 1))
-  `(cl-letf (((symbol-function 'rexel--ws-open)
-              (lambda (endpoint _path _protocol on-open _on-message on-close)
-                (when (equal endpoint "dead") (error "Refused"))
-                (let ((ws (list endpoint)))
-                  (push (list endpoint ws on-open on-close) ,dialled)
-                  ws)))
-             ((symbol-function 'rexel--send-hello) #'ignore)
-             ((symbol-function 'rexel--on-control-close)
-              (lambda (_conn) (setq closed t))))
-     ,@body))
+  `(let (wss)
+     (cl-letf (((symbol-function 'rexel--ws-open)
+                (lambda (endpoint _path _protocol on-open _on-message on-close)
+                  (when (equal endpoint "dead") (error "Refused"))
+                  (let ((ws (rexel-test--ws)))
+                    (push ws wss)
+                    (push (list endpoint ws on-open on-close) ,dialled)
+                    ws)))
+               ((symbol-function 'rexel--send-hello) #'ignore)
+               ((symbol-function 'rexel--on-control-close)
+                (lambda (_conn) (setq closed t))))
+       (unwind-protect
+           (progn ,@body)
+         (mapc #'rexel-test--ws-delete wss)))))
 
 (defun rexel-test--dial-event (dial event)
   "Run the on-open or on-close callback of DIAL, as EVENT says."
@@ -2396,6 +2404,22 @@ STREAMING non-nil the connection does so from the start."
           (should-not (process-live-p process)))
       (rexel-test--ws-delete ws))))
 
+(ert-deftest rexel-test-ws-stream-reads-what-an-exited-command-left ()
+  (let* ((process (make-process :name "rexel-test" :noquery t :coding 'binary
+                                :connection-type 'pipe :filter #'rexel--ws-filter
+                                :command '("printf" "\\202\\001a\\202\\001b")))
+         (ws (websocket-inner-create :conn process :url "u" :ready-state 'open))
+         pieces)
+    (process-put process :websocket ws)
+    (process-put process :streaming t)
+    (setf (websocket-on-message ws)
+          (lambda (_ws frame) (push (websocket-frame-payload frame) pieces)))
+    ;; Emacs is busy until the command has exited.
+    (call-process "sleep" nil nil nil "0.2")
+    (should-not (process-live-p process))
+    (while (accept-process-output process 0.1))
+    (should (equal '("b" "a") pieces))))
+
 (defun rexel-test--ws (&optional state silence)
   "Return a WebSocket in STATE, by default `open', on a pipe process.
 The process was last read from SILENCE seconds ago, by default now."
@@ -3251,23 +3275,17 @@ is waiting to be read."
     (should-error (rexel-start-server) :type 'user-error)))
 
 (ert-deftest rexel-test-start-server-arguments ()
-  "The server gets `rexel-server-arguments'; without Unix sockets Emacs has
-to reach it."
+  "The server gets `rexel-server-arguments'."
   (let ((rexel-server-arguments '("--extra-listen" "http://127.0.0.1:7297"))
-        (endpoint "http://127.0.0.1:7297")
         args)
     (cl-letf (((symbol-function 'rexel--program) (lambda () "rex"))
               ((symbol-function 'call-process)
                (lambda (_program _in _out _display &rest rest)
                  (setq args rest)
-                 0))
-              ((symbol-function 'rexel--unix-sockets-p) #'ignore)
-              ((symbol-function 'rexel--local-endpoint) (lambda () endpoint)))
+                 0)))
       (rexel-start-server)
       (should (equal '("server" "start" "--extra-listen" "http://127.0.0.1:7297")
-                     args))
-      (setq endpoint nil)
-      (should-error (rexel-start-server) :type 'user-error))))
+                     args)))))
 
 (ert-deftest rexel-test-annotation ()
   "A block is annotated with the state of a stream that is not live."

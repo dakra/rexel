@@ -246,7 +246,7 @@
     {"eval": "(switch-to-buffer \"*scratch*\")"},
 
     {"group": "remote-ssh", "comment": "in a TRAMP directory over ssh on a machine without a known server, M-x rexel uses the server at the directory's ssh:// address, which ssh forwards; the shell starts in the directory there, and default-directory follows it under the TRAMP prefix"},
-    {"eval": "(progn (rexel-elate-use \"local\") (rexel-elate--fake-ssh) (rexel-elate-relay-start 'ssh) (setq rexel-default-session (concat rexel-elate-label \"-ssh\")) (switch-to-buffer \"*scratch*\"))"},
+    {"eval": "(progn (rexel-elate-use \"local\") (rexel-elate--fake-ssh 'ssh) (rexel-elate-relay-start 'ssh) (setq rexel-default-session (concat rexel-elate-label \"-ssh\")) (switch-to-buffer \"*scratch*\"))"},
     {"eval": "(let ((default-directory \"/ssh:rexel-elate:/usr/lib/\")) (rexel))"},
     {"wait": "until", "pred": "(and (rexel-elate-live-p) (equal '(\"ssh://rexel-elate\") (rexel--conn-endpoints (buffer-local-value 'rexel--conn (rexel-elate-block)))) (equal \"rexel-elate\" (rexel--conn-host (buffer-local-value 'rexel--conn (rexel-elate-block)))) (rexel-elate-named-p \"1\" nil \"-ssh\"))"},
     {"type": "echo r1:$PWD"},

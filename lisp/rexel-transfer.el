@@ -28,6 +28,8 @@
 
 (declare-function rexel--conn-ws "rexel" (cl-x) t)
 (declare-function rexel--conn-host "rexel" (cl-x) t)
+(declare-function rexel--conn-endpoint "rexel" (cl-x) t)
+(declare-function rexel--address "rexel" (endpoint))
 (declare-function rexel--conn-attaching "rexel" (cl-x) t)
 (declare-function rexel--conn-name "rexel" (conn))
 (declare-function rexel--ready-p "rexel" (conn))
@@ -87,8 +89,8 @@ TEMP is non-nil when FILE is a copy to delete afterwards."
   "Hand FILES to the program in this block by typing their paths.
 When the server runs on this machine and all FILES are local, their own
 paths are typed, quoted for the block's shell.  Otherwise the files are
-uploaded in batches of `rexel--upload-batch-max' and the server types the
-paths it stores them under; calls made in one command share a batch."
+uploaded in batches and the server types the paths it stores them under;
+calls made in one command share a batch."
   (cond
    ((null rexel--conn)
     (user-error "Not connected; use M-x rexel-attach"))
@@ -120,6 +122,15 @@ returning, until it counts as stalled."
       (run-at-time 0.01 nil #'rexel--upload-next buf)
     (rexel--upload-start buf)))
 
+(defun rexel--upload-batch-size ()
+  "Return the most files to upload to this block at a time.
+Where each connection is a command, it can be an ssh login, and sshd
+refuses some once 10 are in progress."
+  (if (and rexel--conn
+           (consp (rexel--address (rexel--conn-endpoint rexel--conn))))
+      8
+    rexel--upload-batch-max))
+
 (defun rexel--upload-start (buf)
   "Start the next batch of BUF's queued files unless one is in progress.
 Remote files are fetched, then every file is announced before any is
@@ -127,7 +138,7 @@ sent, so the server refuses a batch over its limits with nothing sent."
   (when (buffer-live-p buf)
     (with-current-buffer buf
       (when (and rexel--upload-queue (null rexel--uploads))
-        (let* ((files (seq-take rexel--upload-queue rexel--upload-batch-max))
+        (let* ((files (seq-take rexel--upload-queue (rexel--upload-batch-size)))
                (count (length files))
                (batch (and (> count 1) (rexel--uuid)))
                (uploads (mapcar (lambda (file)
@@ -235,10 +246,11 @@ reads it from the kept bytes, which are few: a handshake and pings."
 (defun rexel--close-status (bytes)
   "Return the status of the close frame in BYTES, or nil if they have none.
 BYTES are all a server sent on a WebSocket, with or without its
-handshake response.  A close frame without a status gives 1005.
-Frames websocket.el cannot read end the search."
-  (let ((pos (if (string-prefix-p "HTTP/" bytes)
-                 (+ 4 (or (string-search "\r\n\r\n" bytes) (length bytes)))
+handshake response, which can follow a greeting of the host's shell.
+A close frame without a status gives 1005.  Frames websocket.el cannot
+read end the search."
+  (let ((pos (if-let* ((response (string-search "HTTP/1.1 " bytes)))
+                 (+ 4 (or (string-search "\r\n\r\n" bytes response) (length bytes)))
                0))
         (total (length bytes))
         status)

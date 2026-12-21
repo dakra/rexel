@@ -5,7 +5,8 @@
   "variants": {
     "unix": {"host": "unix"},
     "tcp": {"host": "tcp"},
-    "ssh": {"host": "ssh"}
+    "ssh": {"host": "ssh"},
+    "pipe": {"host": "pipe"}
   },
   "defaults": {"timeout": 15},
   "session": {"ui": "tty", "size": "120x36", "eval_file": ["../lib/rexel-setup.el"]},

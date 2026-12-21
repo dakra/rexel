@@ -4,6 +4,13 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Added
+- Windows works without a TCP address of the server.  This machine's
+  server is reached at its named pipe through `rex`, an `ssh://` address
+  can name a host with Windows, and Emacs on Windows can use `ssh://`
+  addresses.  Where ssh has no socket to forward, each terminal and
+  transfer is an ssh login of its own.
+
 ### Changed
 - A lot of output in a block takes Emacs a fraction of the time: 4 MB
   that kept a fresh Emacs busy for half a second, most of it collecting

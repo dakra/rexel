@@ -2,7 +2,7 @@
   "name": "forward",
   "comment": "Port forwards on a server reached under a label: the command and its prompts, connections relayed in both directions, links to localhost, what follows when a block starts and stops listening on a port, and the tunnel blocks on the server through a redial, a detach and the end of the block.  The server runs on this machine, so a forwarded port is taken here and the forward listens on another one; a small HTTP server in the block answers with its port.  For a reverse forward Emacs runs that HTTP server and curl is typed into the block; the port is taken on the server's machine too, so the server picks another.",
   "params": {"host": "unix"},
-  "variants": {"unix": {"host": "unix"}, "tcp": {"host": "tcp"}, "ssh": {"host": "ssh"}},
+  "variants": {"unix": {"host": "unix"}, "tcp": {"host": "tcp"}, "ssh": {"host": "ssh"}, "pipe": {"host": "pipe"}},
   "requires": {"executable": ["curl", "python3"]},
   "defaults": {"timeout": 20},
   "session": {"ui": "tty", "size": "120x36", "eval_file": ["../lib/rexel-setup.el"]},

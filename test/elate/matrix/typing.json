@@ -8,6 +8,7 @@
     "tcp": {"host": "tcp"},
     "fallback": {"host": "fallback"},
     "ssh": {"host": "ssh"},
+    "pipe": {"host": "pipe"},
     "tls": {"host": "tls"}
   },
   "defaults": {"timeout": 15},
