@@ -18,6 +18,7 @@
 
 (defvar embark-keymap-alist)
 (defvar embark-default-action-overrides)
+(defvar embark-multitarget-actions)
 (defvar embark-buffer-map)
 (defvar embark-general-map)
 
@@ -366,6 +367,7 @@ The sessions and statuses listed by then are used."
   "The Embark actions are added and taken away, a key bound meanwhile kept."
   (let ((embark-keymap-alist '((buffer embark-buffer-map)))
         (embark-default-action-overrides '((file . find-file)))
+        (embark-multitarget-actions '(embark-insert))
         (embark-buffer-map (make-sparse-keymap))
         (embark-general-map (make-sparse-keymap)))
     (consult-rexel--embark t)
@@ -378,7 +380,10 @@ The sessions and statuses listed by then are used."
     (should (eq 'switch-to-buffer
                 (alist-get '(buffer . consult-rexel) embark-default-action-overrides
                            nil nil #'equal)))
+    (should (equal '(consult-rexel-attach-sessions embark-insert)
+                   embark-multitarget-actions))
     (consult-rexel--embark nil)
+    (should (equal '(embark-insert) embark-multitarget-actions))
     (should-not (lookup-key embark-buffer-map "R"))
     (should (equal '((buffer embark-buffer-map)) embark-keymap-alist))
     (should (equal '((file . find-file)) embark-default-action-overrides))
@@ -386,6 +391,37 @@ The sessions and statuses listed by then are used."
     (define-key embark-buffer-map "R" #'ignore)
     (consult-rexel--embark nil)
     (should (eq #'ignore (lookup-key embark-buffer-map "R")))))
+
+(ert-deftest consult-rexel-test-attach-sessions ()
+  "One session is attached and shown, several are attached alone."
+  (let* ((conn (rexel--make-conn :client-id t))
+         (remote (rexel--make-conn :client-id t :host "studio"))
+         (down (rexel--make-conn :host "down"))
+         (rexel--conns (list conn remote down))
+         (consult-rexel--sessions
+          `(("one" ,conn . "s1") ("two@studio" ,remote . "s2") ("three@down" ,down . "s3")))
+         (shown nil))
+    (consult-rexel-test--with-requests sent
+      (cl-letf (((symbol-function 'rexel--apply-view) #'ignore)
+                ((symbol-function 'rexel--forward-close-leftovers) #'ignore)
+                ((symbol-function 'rexel--show-attached)
+                 (lambda (_conn sid &rest _) (push sid shown)))
+                (inhibit-message t))
+        (consult-rexel-attach-sessions '("one" "two@studio"))
+        (should (equal `((,conn "session.attach" ((session_id . "s1")))
+                         (,remote "session.attach" ((session_id . "s2"))))
+                       (mapcar (lambda (r) (seq-take r 3)) (reverse sent))))
+        (dolist (request sent)
+          (consult-rexel-test--answer request '((view . ((label . "x"))))))
+        (should-not shown)
+        (consult-rexel-attach-sessions '("two@studio"))
+        (consult-rexel-test--answer (car sent) '((view . ((label . "x")))))
+        (should (equal '("s2") shown))
+        ;; With a server that cannot be reached none is attached.
+        (setq sent nil)
+        (should-error (consult-rexel-attach-sessions '("one" "three@down"))
+                      :type 'user-error)
+        (should-not sent)))))
 
 (ert-deftest consult-rexel-test-block-action-refuses-other-buffers ()
   "An action on a block runs in its buffer and refuses any other buffer."

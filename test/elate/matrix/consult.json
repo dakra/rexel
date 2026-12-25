@@ -1,6 +1,6 @@
 {
   "name": "consult",
-  "comment": "The pickers of consult-rexel, driven through their prompts with the default completion: consult-rexel-project for the session of a project and consult-rexel for every session.  They use this machine's server and need consult, see rexel-elate-load-consult.",
+  "comment": "The pickers of consult-rexel, driven through their prompts with the default completion: consult-rexel-project for the session of a project and consult-rexel for every session.  They use this machine's server and need consult and Embark, see rexel-elate-load-consult.",
   "defaults": {"timeout": 15},
   "session": {"ui": "tty", "size": "120x36", "eval_file": ["../lib/rexel-setup.el"]},
   "steps": [
@@ -80,6 +80,22 @@
     {"eval": "(rexel-elate-answer rexel-elate-proj)"},
     {"keys": "TAB RET", "delivery": "events"},
     {"wait": "until", "pred": "(and (= 2 (length (rexel-elate-blocks rexel-elate-proj))) (not (active-minibuffer-window)))"},
+
+    {"group": "embark", "comment": "sessions marked with embark-select are attached together, and none is shown"},
+    {"eval": "(progn (consult-rexel-mode) (define-key minibuffer-local-map (kbd \"<f6>\") #'embark-act) (setq rexel-attach-display 'ask))"},
+    {"eval": "(dolist (label (list rexel-elate-proj rexel-elate-home)) (with-current-buffer (car (rexel-elate-blocks label)) (rexel-detach)))"},
+    {"wait": "until", "pred": "(null (rexel-elate-blocks))"},
+    {"eval": "(progn (switch-to-buffer \"*scratch*\") (delete-other-windows))"},
+    {"keys": "M-x consult-rexel RET", "delivery": "events"},
+    {"wait": "prompt"},
+    {"eval": "(rexel-elate-answer rexel-elate-proj)"},
+    {"keys": "TAB <f6> SPC", "delivery": "events"},
+    {"eval": "(rexel-elate-answer rexel-elate-home)"},
+    {"keys": "TAB <f6> SPC", "delivery": "events"},
+    {"keys": "<f6> A a y", "delivery": "events"},
+    {"wait": "until", "pred": "(and (= 2 (length (rexel-elate-blocks rexel-elate-proj))) (= 2 (length (rexel-elate-blocks rexel-elate-home))) (seq-every-p (lambda (b) (eq 'live (buffer-local-value 'rexel--data-state b))) (rexel-elate-blocks)))"},
+    {"assert": {"eval": "(and (not (active-minibuffer-window)) (equal (list (get-buffer \"*scratch*\")) (mapcar #'window-buffer (window-list))))"}},
+    {"assert": {"eval": "(= 2 (length (delete-dups (mapcar (lambda (b) (buffer-local-value 'rexel--session-id b)) (rexel-block-buffers)))))"}, "comment": "no other session of the server is attached"},
 
     {"group": "cleanup"},
     {"eval": "(rexel-elate-cleanup)"}

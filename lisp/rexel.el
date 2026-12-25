@@ -20,7 +20,8 @@
 ;; scrollback, search, copy mode and key encoding behave as in a local
 ;; terminal.  Keystrokes travel back over Rex's control connection.
 ;;
-;; `rexel-attach' picks a session and `rexel-new-session' creates one.
+;; `rexel-attach' picks a session, `rexel-attach-all' takes them all, and
+;; `rexel-new-session' creates one.
 ;; `rexel' shows one session of its own, as `ghostel' shows a terminal,
 ;; and `rexel-project' in rexel-project.el the session of a project.
 ;; In a block buffer `rexel-prefix-key' (C-c C-r) prefixes the block and
@@ -1606,6 +1607,26 @@ The server answers nothing about a session that is being reattached."
         ((assoc sid (rexel--conn-sessions conn))
          (rexel--with-view conn sid callback))
         (t (rexel--attach conn sid callback))))
+
+(defun rexel--attach-sessions (sessions)
+  "Attach to those of SESSIONS that are not attached and show none.
+SESSIONS is a list of (CONN . SESSION-ID).  A message tells when all are
+attached; one that cannot be leaves its own message instead."
+  (let* ((new (seq-remove (lambda (session)
+                            (assoc (cdr session)
+                                   (rexel--conn-sessions (car session))))
+                          sessions))
+         (count (length new))
+         (left count))
+    (if (null new)
+        (message "rexel: no session left to attach to")
+      (pcase-dolist (`(,conn . ,sid) new)
+        (rexel--with-session
+         conn sid
+         (lambda (_view)
+           (when (zerop (cl-decf left))
+             (message "rexel: attached %d session%s"
+                      count (if (= count 1) "" "s")))))))))
 
 (defun rexel--show-attached (conn sid view display)
   "Show session SID's VIEW on CONN as DISPLAY, a `rexel-attach-display' value."
@@ -4174,6 +4195,25 @@ ask for a block or a tab to show."
              (rexel--attach-session conn sid (if ask 'ask rexel-attach-display)))))))
 
 ;;;###autoload
+(defun rexel-attach-all ()
+  "Attach to every session of a Rex server without showing any.
+Each of their terminals gets a ghostel buffer.  Sessions Emacs is
+attached to are left as they are."
+  (interactive)
+  (ghostel-ensure-module)
+  (rexel--connect
+   (rexel--read-host)
+   (lambda (conn)
+     (rexel--request
+      conn "session.list" nil
+      (lambda (result err)
+        (if err
+            (message "rexel: session.list: %s" (rexel--error-string err))
+          (rexel--attach-sessions
+           (mapcar (lambda (s) (cons conn (alist-get 'session_id s)))
+                   (alist-get 'sessions result)))))))))
+
+;;;###autoload
 (defun rexel-new-session (&optional label)
   "Create a Rex session with one shell, labelled LABEL, and attach to it.
 `rexel-session-label-function' may change LABEL; a nil or empty label lets the
@@ -4687,9 +4727,11 @@ block's, and each call reopens the one closed before on that server."
       (define-key map (kbd (concat "C-" key)) command))
     (define-key map (kbd "RET") #'rexel-split)
     (define-key map [C-return] #'rexel-split)
-    ;; "C-F" names C-f.
+    ;; "C-F" names C-f, and "C-A" C-a.
     (define-key map (kbd "F") #'rexel-port-forward-reverse)
     (define-key map (kbd "C-S-f") #'rexel-port-forward-reverse)
+    (define-key map (kbd "A") #'rexel-attach-all)
+    (define-key map (kbd "C-S-a") #'rexel-attach-all)
     map)
   "Commands available behind `rexel-prefix-key' in block buffers.
 Each key is also bound with Control.")
@@ -4718,6 +4760,7 @@ Each key is also bound with Control.")
     ["Undo Close" rexel-undo-close :help "Reopen the block closed last"]
     "--"
     ["Attach to Session..." rexel-attach]
+    ["Attach to All Sessions" rexel-attach-all]
     ["New Session..." rexel-new-session]
     ["Rename Session..." rexel-rename-session]
     ["Detach" rexel-detach :help "Kill the buffers, keep the session running"]

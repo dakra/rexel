@@ -56,6 +56,7 @@
 (defvar consult-ghostel-project-sources)
 (defvar embark-keymap-alist)
 (defvar embark-default-action-overrides)
+(defvar embark-multitarget-actions)
 (defvar embark-buffer-map)
 (defvar embark-general-map)
 
@@ -638,6 +639,14 @@ layout is previewed in the selected window."
 
 ;;; Embark actions
 
+(defun consult-rexel-attach-sessions (names)
+  "Attach the listed sessions NAMES.
+A single one is shown as `consult-rexel-attach-session' shows it, and of
+several none is.  Embark calls this with every session it acts on."
+  (if (cdr names)
+      (rexel--attach-sessions (mapcar #'consult-rexel--session names))
+    (consult-rexel-attach-session (car names))))
+
 (defun consult-rexel--read-session (prompt)
   "Read the name of a listed session with PROMPT."
   (completing-read prompt consult-rexel--sessions nil t))
@@ -716,7 +725,7 @@ A string for `kbd', bound to `consult-rexel-block-map' when
 (defvar consult-rexel-session-map
   (let ((map (make-sparse-keymap)))
     (define-key map (kbd "RET") #'consult-rexel-attach-session)
-    (define-key map "a" #'consult-rexel-attach-session)
+    (define-key map "a" #'consult-rexel-attach-sessions)
     (define-key map "d" #'consult-rexel-detach-session)
     (define-key map "$" #'consult-rexel-rename-session)
     (define-key map "k" #'consult-rexel-kill-session)
@@ -737,6 +746,9 @@ overrides name the commands that take the target."
              (define-key embark-buffer-map key nil)))))
   (setf (alist-get 'rexel-session embark-keymap-alist nil t)
         (and enable '(consult-rexel-session-map)))
+  (setq embark-multitarget-actions
+        (append (and enable '(consult-rexel-attach-sessions))
+                (remq 'consult-rexel-attach-sessions embark-multitarget-actions)))
   (pcase-dolist (`(,key . ,command)
                  '((rexel-session . consult-rexel-attach-session)
                    ((buffer . consult-rexel) . switch-to-buffer)

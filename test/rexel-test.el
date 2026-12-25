@@ -1368,14 +1368,16 @@ A tab of one tiled block shows that block, whatever floats above it."
   "Every key of `rexel-prefix-map' is bound with Control too."
   (dolist (keys '(("d" "C-d") ("c" "C-c") ("x" "C-x") ("u" "C-u") ("3" "C-3")
                   ("=" "C-=") ("$" "C-$") ("<left>" "C-<left>")
-                  ("RET" "C-<return>") ("F" "C-S-f")))
+                  ("RET" "C-<return>") ("F" "C-S-f") ("A" "C-S-a")))
     (let ((command (lookup-key rexel-prefix-map (kbd (car keys)))))
       (should (commandp command))
       (should (eq command (lookup-key rexel-prefix-map (kbd (cadr keys)))))))
   (should-not (lookup-key rexel-prefix-map [return]))
   ;; A terminal sends C-S-f as C-f, which stays the key of f.
   (should (eq #'rexel-port-forward (lookup-key rexel-prefix-map (kbd "C-f"))))
-  (should (eq #'rexel-port-forward-reverse (lookup-key rexel-prefix-map "F"))))
+  (should (eq #'rexel-port-forward-reverse (lookup-key rexel-prefix-map "F")))
+  (should (eq #'rexel-attach (lookup-key rexel-prefix-map (kbd "C-a"))))
+  (should (eq #'rexel-attach-all (lookup-key rexel-prefix-map "A"))))
 
 (ert-deftest rexel-test-prefix-key-rebinds ()
   "Customizing `rexel-prefix-key' moves the prefix map, also to a key vector."
@@ -1904,6 +1906,7 @@ A record left by a program that ended does not count as a report."
              (lambda (&rest _) (ert-fail "connected"))))
     (should-error (rexel) :type 'user-error)
     (should-error (rexel-attach) :type 'user-error)
+    (should-error (rexel-attach-all) :type 'user-error)
     (should-error (rexel-new-session) :type 'user-error)
     (rexel-test--with-fake-conn sent
       (let ((rexel--conns (list rexel--conn)))
@@ -6051,6 +6054,64 @@ action's function runs at once."
         (should (= 2 (length sent)))
         (should (= 1 (length messages)))
         (should-error (rexel-attach-session "studio" "a") :type 'user-error)))))
+
+(ert-deftest rexel-test-attach-all ()
+  "Every session not attached is attached and none shown."
+  (rexel-test--with-fake-conn sent
+    (let* ((conn rexel--conn)
+           (messages nil)
+           (list-sessions
+            (lambda (&rest ids)
+              (rexel-attach-all)
+              (should (equal "session.list" (alist-get 'method (car sent))))
+              (let ((request (car sent)))
+                (setq sent nil)
+                (rexel-test--respond
+                 conn request
+                 `((sessions . ,(vconcat (mapcar (lambda (id) `((session_id . ,id)))
+                                                 ids))))))
+              (should (seq-every-p (lambda (o)
+                                     (equal "session.attach" (alist-get 'method o)))
+                                   sent))
+              (reverse sent)))
+           (sid (lambda (o) (alist-get 'session_id (alist-get 'payload o)))))
+      (setf (rexel--conn-sessions conn) '(("a" . "work")))
+      (cl-letf (((symbol-function 'ghostel-ensure-module) #'ignore)
+                ((symbol-function 'rexel--read-host) #'ignore)
+                ((symbol-function 'rexel--connect)
+                 (lambda (_host callback) (funcall callback conn)))
+                ((symbol-function 'rexel--ensure-block-buffer)
+                 (lambda (conn _sid bid)
+                   (puthash bid (current-buffer) (rexel--conn-blocks conn))))
+                ((symbol-function 'pop-to-buffer)
+                 (lambda (&rest _) (ert-fail "showed a buffer")))
+                ((symbol-function 'message)
+                 (lambda (&rest args) (push (apply #'format args) messages))))
+        (let ((requests (funcall list-sessions "a" "b" "c")))
+          (should (equal '("b" "c") (mapcar sid requests)))
+          (rexel-test--respond conn (car requests)
+                               `((view . ,(rexel-test--view "block:00000b"))))
+          (should-not messages)
+          (rexel-test--respond conn (cadr requests)
+                               `((view . ,(rexel-test--view "block:00000c")))))
+        (should (equal '("rexel: attached 2 sessions") messages))
+        (should (equal '("a" "b" "c")
+                       (sort (mapcar #'car (rexel--conn-sessions conn)) #'string<)))
+        ;; Nothing is left, with sessions and without.
+        (setq messages nil)
+        (should-not (funcall list-sessions "a" "b" "c"))
+        (should-not (funcall list-sessions))
+        (should (equal (make-list 2 "rexel: no session left to attach to")
+                       messages))
+        ;; The message of a session that is gone stays the last one.
+        (setq messages nil)
+        (let ((requests (funcall list-sessions "d" "e")))
+          (rexel-test--respond conn (car requests) nil
+                               '((code . "session_not_found") (message . "gone")))
+          (rexel-test--respond conn (cadr requests)
+                               `((view . ,(rexel-test--view "block:00000e")))))
+        (should (= 1 (length messages)))
+        (should (string-prefix-p "rexel: session.attach: " (car messages)))))))
 
 (ert-deftest rexel-test-attached-connection-first ()
   "Of two connections to a server the one attached to the session is used."

@@ -103,9 +103,10 @@ The rest of this document covers each part in detail.
 
 * Servers
 
-=M-x rexel-attach= and =M-x rexel-new-session= ask for a server when more
-than one is known.  Servers are this machine's (from =rex server status=),
-the hosts known to Rex (=rex hosts=) and =rexel-hosts=.
+=M-x rexel-attach=, =M-x rexel-attach-all= and =M-x rexel-new-session= ask
+for a server when more than one is known.  Servers are this machine's (from
+=rex server status=), the hosts known to Rex (=rex hosts=) and
+=rexel-hosts=.
 
 ** Tailscale
 
@@ -208,6 +209,10 @@ the frame's windows from it, as =rexel-sync-layout= does.
 =rexel-attach-display= set to =focused= shows the focused block without
 asking, and =layout= the active tab's layout; =C-u M-x rexel-attach= asks
 whatever it is set to.
+
+=M-x rexel-attach-all= (=C-c C-r A=) attaches to every session of a server,
+such as after a restart of Emacs.  It shows none of them and leaves your
+windows as they are.
 
 A block buffer is named =*rex:SESSION:TAB*=, after its session and the
 label of its tab, or the tab's number when it has no label.  The other
@@ -363,6 +368,7 @@ In a block buffer =C-c C-r= (=rexel-prefix-key=) prefixes:
 | ~c~        | ~rexel-new-tab~                              |
 | ~m~        | ~rexel-move-tab~, to another session         |
 | ~a~        | ~rexel-attach~                               |
+| ~A~        | ~rexel-attach-all~                           |
 | ~n~        | ~rexel-new-session~                          |
 | ~=~        | ~rexel-sync-layout~, see [[*Layout and size][Layout and size]]       |
 | ~$~        | ~rexel-rename-session~                       |
@@ -376,13 +382,13 @@ In a block buffer =C-c C-r= (=rexel-prefix-key=) prefixes:
 Each key works with Control held too: =C-c C-r C-d= detaches like
 =C-c C-r d=.  =C-c C-r C-m= is =C-c C-r RET=.  Some terminals send no
 Control variant of ~2~, ~3~, ~=~, ~$~, ~/~ or ~RET~, and send the one of ~F~
-as that of ~f~.
+as that of ~f~ and the one of ~A~ as that of ~a~.
 
 A split or tab's shell starts in the directory of the current block's
 shell.
 
 The map is =rexel-prefix-map=.  Bound globally, as in the [[*Quick start][Quick start]],
-its ~a~, ~n~, ~=~ and ~/~ work in any buffer and ~u~ in Dired, where it sends the
+its ~a~, ~A~, ~n~, ~=~ and ~/~ work in any buffer and ~u~ in Dired, where it sends the
 marked files to a block buffer you pick; the other commands need a block
 buffer.  Modes that bind =C-c C-r= themselves, such as Org, Python and
 Magit, keep it.  To move the prefix in block buffers, customize
@@ -478,6 +484,9 @@ buffer prompt, =R= (=consult-rexel-embark-key=) prefixes the actions on a
 Rex block: =R d= detaches its session, =R x= closes the block and =R $=
 renames the session, the keys of =C-c C-r=.  On a session in
 =consult-rexel=, =a= attaches, =d= detaches, =$= renames and =k= destroys it.
+To attach several sessions, mark each with =embark-select= (=SPC= after
+=embark-act=), then use =a= through =embark-act-all= (=A= after =embark-act=).
+None of them is shown.
 
 * Uploading files
 

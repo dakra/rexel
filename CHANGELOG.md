@@ -10,6 +10,10 @@ All notable changes to this project will be documented in this file.
   can name a host with Windows, and Emacs on Windows can use `ssh://`
   addresses.  Where ssh has no socket to forward, each terminal and
   transfer is an ssh login of its own.
+- `rexel-attach-all` (`C-c C-r A`) attaches to every session of a
+  server without showing any, such as after a restart of Emacs.
+- In `consult-rexel`, Embark's `a` through `embark-act-all` attaches all
+  the sessions marked with `embark-select` without showing any.
 
 ### Changed
 - A lot of output in a block takes Emacs a fraction of the time: 4 MB

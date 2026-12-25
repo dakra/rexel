@@ -355,11 +355,14 @@ Its prompt is \"$ \"."
 
 (defun rexel-elate-load-consult ()
   "Load consult-rexel from this checkout, and consult-ghostel if it is there.
-consult comes from REXEL_ELATE_CONSULT or the user's Emacs directory."
+consult and Embark come from REXEL_ELATE_CONSULT and REXEL_ELATE_EMBARK or
+the user's Emacs directory."
   (let ((repo (expand-file-name "../" (file-name-directory
                                        (locate-library "rexel")))))
     (add-to-list 'load-path (rexel-elate--dir "REXEL_ELATE_CONSULT"
                                               ".emacs.d/lib/consult" ".cache/consult"))
+    (add-to-list 'load-path (rexel-elate--dir "REXEL_ELATE_EMBARK"
+                                              ".emacs.d/lib/embark" ".cache/embark"))
     (add-to-list 'load-path (expand-file-name "extensions/consult-ghostel"
                                               ghostel-module-directory))
     (add-to-list 'load-path (expand-file-name "extensions/consult-rexel" repo))
