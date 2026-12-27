@@ -30,6 +30,8 @@ All notable changes to this project will be documented in this file.
 - A block could get a second buffer that stayed blank when a function on
   `ghostel-mode-hook` waited for a process, such as one that looks up a
   password.
+- A block got a second buffer when its tab was moved to another session
+  while its stream was being opened.
 
 ## [0.8.0] — 2026-12-16
 

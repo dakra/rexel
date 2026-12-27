@@ -2573,22 +2573,25 @@ Return nil while the wrapper itself is in the foreground; before it execs
 (defun rexel--open-data-connection (conn buf)
   "Stream the terminal of BUF's block from CONN into its ghostel terminal."
   (let ((sid (buffer-local-value 'rexel--session-id buf))
-        (bid (buffer-local-value 'rexel--block-id buf)))
+        (bid (buffer-local-value 'rexel--block-id buf))
+        (stream (rexel--make-stream)))
+    (setf (buffer-local-value 'rexel--stream buf) stream)
     (rexel--request
      conn "data.connect"
      `((session_id . ,sid) (block_id . ,bid)
        (data_ref_id . "terminal") (subprotocol . "rex.data.terminal.v1"))
      (lambda (result err)
-       (cond
-        (err (rexel--data-failed buf (format "data.connect: %s"
-                                             (rexel--error-string err))))
-        ((buffer-live-p buf)
-         (with-current-buffer buf
-           (setq rexel--data-state 'welcome
-                 rexel--stream (rexel--make-stream))
-           (condition-case err
-               (rexel--open-stream (rexel--hello (alist-get 'ticket result)))
-             (error (rexel--data-failed buf (error-message-string err)))))))))))
+       ;; The stream may have been closed meanwhile, as when its tab moves.
+       (when (and (buffer-live-p buf)
+                  (eq stream (buffer-local-value 'rexel--stream buf)))
+         (if err
+             (rexel--data-failed buf (format "data.connect: %s"
+                                             (rexel--error-string err)))
+           (with-current-buffer buf
+             (setq rexel--data-state 'welcome)
+             (condition-case err
+                 (rexel--open-stream (rexel--hello (alist-get 'ticket result)))
+               (error (rexel--data-failed buf (error-message-string err)))))))))))
 
 (defun rexel--hello (ticket)
   "Return the HELLO message opening a data connection with TICKET."

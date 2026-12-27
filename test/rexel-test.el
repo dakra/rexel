@@ -685,6 +685,25 @@ The terminal and the stream's connection are stubbed."
                              '((ticket . "AAAA")))
         (should (eq 'welcome rexel--data-state))))))
 
+(ert-deftest rexel-test-late-connect-answer ()
+  "The answer to the `data.connect' of a stream closed meanwhile does nothing."
+  (dolist (late '((((ticket . "AAAA")) nil) (nil ((code . "not_found")))))
+    (rexel-test--with-fake-conn sent
+      (let ((conn rexel--conn))
+        (rexel-test--with-attached-block conn
+          (rexel--open-data-connection conn (current-buffer))
+          (rexel--close-stream)
+          (apply #'rexel-test--respond conn (car sent) late)
+          (should (eq 'closed rexel--data-state))
+          ;; Nor does it once the block is streamed again.
+          (let ((first (car sent)))
+            (rexel--ensure-block-buffer conn "s" rexel--block-id)
+            (apply #'rexel-test--respond conn first late)
+            (should-not rexel--data-state)
+            (rexel-test--respond conn (rexel-test--find "data.connect" sent)
+                                 '((ticket . "AAAA")))
+            (should (eq 'welcome rexel--data-state))))))))
+
 (ert-deftest rexel-test-reattach-sends-keys-typed-during-outage ()
   "Bytes typed while the connection was down go out once, and the block streams."
   (rexel-test--with-fake-conn sent
