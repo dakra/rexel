@@ -27,6 +27,9 @@ All notable changes to this project will be documented in this file.
   waited to send the server a request.
 - A block stopped updating with "malformed data handshake" when its
   connection dropped again while a reconnect was being answered.
+- A block could get a second buffer that stayed blank when a function on
+  `ghostel-mode-hook` waited for a process, such as one that looks up a
+  password.
 
 ## [0.8.0] — 2026-12-16
 

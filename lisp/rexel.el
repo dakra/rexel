@@ -707,6 +707,27 @@ return.  A streaming connection needs that mark."
           (while (rexel--ws-read process))
         (process-put process :handling handling)))))
 
+(defun rexel--hold-messages (ws function)
+  "Call FUNCTION and hold back the messages WS receives until it returns.
+They are handled in their order afterwards.  A quit in FUNCTION is
+signalled as an error."
+  (let* ((process (websocket-conn ws))
+         (handling (process-get process :handling))
+         (in-order (process-get process :in-order)))
+    (process-put process :handling t)
+    (process-put process :in-order t)
+    (unwind-protect
+        ;; A quit would drop the messages websocket.el still has.
+        (condition-case nil
+            (funcall function)
+          (quit (user-error "Quit")))
+      (process-put process :handling handling)
+      (process-put process :in-order in-order)
+      ;; Outside of a message handler nothing else reads them before the
+      ;; next message arrives.
+      (when (process-get process :queued)
+        (run-at-time 0 nil #'rexel--ws-filter process "")))))
+
 (defun rexel--ws-read (process)
   "Handle the reads queued for PROCESS.
 Return nil when none is left, or when they do not yet hold a whole frame
@@ -2217,18 +2238,38 @@ buffer is named after the end of BID until a view names its tab."
       (setq buf (rexel--stale-block-buffer bid)))
     (if (and buf (not (eq (buffer-local-value 'rexel--data-state buf) 'closed)))
         buf
-      (rexel--attach-block-buffer
-       conn sid bid
-       (or buf (rexel--buffer-name conn sid (substring bid -6)))))))
+      ;; A function on `ghostel-mode-hook' can wait for a process.  A view
+      ;; handled then would make a second buffer for the block.
+      (rexel--hold-messages
+       (rexel--conn-ws conn)
+       (lambda ()
+         (rexel--attach-block-buffer
+          conn sid bid
+          (or buf (rexel--buffer-name conn sid (substring bid -6)))))))))
+
+(defun rexel--make-terminal (conn sid buffer-or-name)
+  "Make a terminal for a block of session SID on CONN, return its buffer.
+BUFFER-OR-NAME is as for `ghostel-make-terminal'.  Signal an error if CONN
+is not attached to the session, or redialled or left it meanwhile: the
+view of the next attach has the block."
+  (let* ((ws (rexel--conn-ws conn))
+         (session (or (assoc sid (rexel--conn-sessions conn))
+                      (user-error "Not attached to the Rex session")))
+         (buf (ghostel-make-terminal buffer-or-name
+                                     :size '(80 . 24)
+                                     :send #'rexel--pty-out
+                                     :resize #'rexel--resize
+                                     :send-files #'rexel--send-files)))
+    (unless (and (eq ws (rexel--conn-ws conn))
+                 (eq session (assoc sid (rexel--conn-sessions conn))))
+      (kill-buffer buf)
+      (user-error "The Rex session was left while a buffer was made"))
+    buf))
 
 (defun rexel--attach-block-buffer (conn sid bid buffer-or-name)
   "Make a terminal for block BID of session SID on CONN, return its buffer.
 BUFFER-OR-NAME is as for `ghostel-make-terminal'."
-  (with-current-buffer (ghostel-make-terminal buffer-or-name
-                                              :size '(80 . 24)
-                                              :send #'rexel--pty-out
-                                              :resize #'rexel--resize
-                                              :send-files #'rexel--send-files)
+  (with-current-buffer (rexel--make-terminal conn sid buffer-or-name)
     (puthash bid (current-buffer) (rexel--conn-blocks conn))
     ;; A block streamed again on its connection keeps its typed bytes
     ;; and the requests it has in flight.

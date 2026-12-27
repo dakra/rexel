@@ -1469,7 +1469,8 @@ known yet."
   "A buffer streamed again on another connection has no port known or forwarded."
   (rexel-test--with-forwards sent buf
     (let ((other (rexel--make-conn :endpoints (list "y") :host "studio"
-                                   :client-id t :ws (rexel--conn-ws rexel--conn))))
+                                   :client-id t :ws (rexel--conn-ws rexel--conn)
+                                   :sessions (list (cons "k" "work")))))
       (rexel--forward-open "localhost" (rexel-test--free-port))
       (setq rexel--ports '((5173 "localhost" "vite"))
             rexel--forward-remembered '((5173 . 5173)))

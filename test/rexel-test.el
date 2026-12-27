@@ -559,16 +559,18 @@ signals.  `rexel--on-control-close' sets the variable `closed'."
 (defmacro rexel-test--with-fake-conn (sent &rest body)
   "Run BODY with a fake connection whose sent objects collect in SENT."
   (declare (indent 1))
-  `(let ((rexel--conn (rexel--make-conn
-                       :endpoints (list "none") :client-id t
-                       :ws (websocket-inner-create :conn nil :url "u"
-                                                   :ready-state 'closed)))
-         (,sent nil))
-     (cl-letf (((symbol-function 'rexel--send)
-                (lambda (_conn object) (push object ,sent))))
-       (with-temp-buffer
-         (setq rexel--session-id "s" rexel--block-id "b")
-         ,@body))))
+  `(let* ((rexel-test--conn-ws (rexel-test--ws 'closed))
+          (rexel--conn (rexel--make-conn
+                        :endpoints (list "none") :client-id t
+                        :ws rexel-test--conn-ws))
+          (,sent nil))
+     (unwind-protect
+         (cl-letf (((symbol-function 'rexel--send)
+                    (lambda (_conn object) (push object ,sent))))
+           (with-temp-buffer
+             (setq rexel--session-id "s" rexel--block-id "b")
+             ,@body))
+       (rexel-test--ws-delete rexel-test--conn-ws))))
 
 (defun rexel-test--fit (size)
   "Return a stand-in for `ghostel-fit-window' asking for SIZE, a (COLS . ROWS).
@@ -3506,13 +3508,143 @@ takes the views to apply and then the IDs of the blocks."
 
 (ert-deftest rexel-test-new-buffer-is-named-after-its-block ()
   "A buffer made before a view names its tab carries the end of its block ID."
-  (let ((conn (rexel--make-conn :endpoints (list "none")))
-        (named nil))
-    (setf (alist-get "s" (rexel--conn-sessions conn) nil nil #'equal) "work")
-    (cl-letf (((symbol-function 'rexel--attach-block-buffer)
-               (lambda (_conn _sid _bid name) (setq named name) nil)))
-      (rexel--ensure-block-buffer conn "s" "block:01-123456"))
-    (should (equal "*rex:work:123456*" named))))
+  (rexel-test--with-fake-conn _sent
+    (let ((conn rexel--conn)
+          (named nil))
+      (setf (alist-get "s" (rexel--conn-sessions conn) nil nil #'equal) "work")
+      (cl-letf (((symbol-function 'rexel--attach-block-buffer)
+                 (lambda (_conn _sid _bid name) (setq named name) nil)))
+        (rexel--ensure-block-buffer conn "s" "block:01-123456"))
+      (should (equal "*rex:work:123456*" named)))))
+
+(defmacro rexel-test--with-waiting-hook (sent conn during &rest body)
+  "Run BODY with DURING called in the mode hook of the first new terminal.
+DURING is a function without arguments; a function on `ghostel-mode-hook'
+that waits for a process lets Emacs do the same.  CONN is a connection
+attached to the sessions \"s1\" and \"s2\", whose requests collect in SENT."
+  (declare (indent 3))
+  `(rexel-test--with-fake-conn ,sent
+     (let* ((,conn rexel--conn)
+            (rexel--conn nil)
+            (rexel-destroy-empty-sessions nil)
+            (during ,during)
+            (ghostel-mode-hook
+             (list (lambda ()
+                     (when during
+                       (funcall (prog1 during (setq during nil))))))))
+       (setf (rexel--conn-sessions ,conn) (list (cons "s1" "work") (cons "s2" "play"))
+             (websocket-ready-state (rexel--conn-ws ,conn)) 'open
+             (websocket-on-error (rexel--conn-ws ,conn)) #'ignore
+             (websocket-on-message (rexel--conn-ws ,conn))
+             (lambda (_ws frame)
+               (rexel--on-control-message ,conn (websocket-frame-text frame))))
+       (cl-letf (((symbol-function 'ghostel-make-terminal)
+                  (lambda (name &rest _)
+                    (let ((buf (generate-new-buffer name))
+                          (made nil))
+                      (unwind-protect
+                          (with-current-buffer buf
+                            (ghostel-mode)
+                            (setq made buf))
+                        (unless made (kill-buffer buf)))))))
+         (unwind-protect
+             (progn ,@body)
+           (pcase-dolist (`(,_ . ,timer) (rexel--conn-refresh-timers ,conn))
+             (cancel-timer timer))
+           (dolist (sid '("s1" "s2"))
+             (mapc #'rexel--discard-buffer (rexel--session-buffers sid))))))))
+
+(defun rexel-test--receive (conn message)
+  "Have CONN read MESSAGE, an object the server sends."
+  (rexel--ws-filter (websocket-conn (rexel--conn-ws conn))
+                    (rexel-test--frame
+                     1 (encode-coding-string (json-serialize message) 'utf-8))))
+
+(defun rexel-test--receive-view (conn sid revision &rest bids)
+  "Ask on CONN for the view of session SID and receive it.
+It is REVISION, with the blocks BIDS in one tab."
+  (rexel--refresh-view conn sid)
+  (rexel-test--receive
+   conn `((type . "response")
+          (id . ,(number-to-string (rexel--conn-next-id conn)))
+          (payload . ((revision . ,revision)
+                      ,@(apply #'rexel-test--tab-view
+                               (alist-get sid (rexel--conn-sessions conn)
+                                          nil nil #'equal)
+                               bids))))))
+
+(ert-deftest rexel-test-view-while-a-buffer-is-made ()
+  "A view that comes while a block's buffer is made waits for the buffer."
+  (dolist (make (list (lambda (conn)
+                        (rexel-test--receive-view conn "s1" 1 "block:00000a"))
+                      ;; Outside of a message handler.
+                      (lambda (conn)
+                        (rexel--ensure-block-buffer conn "s1" "block:00000a"))))
+    (rexel-test--with-waiting-hook sent conn
+        (lambda () (rexel-test--receive-view conn "s1" 2 "block:00000a" "block:00000b"))
+      (funcall make conn)
+      (accept-process-output nil 0.05)
+      (should-not during)
+      (should (equal '("*rex:work:1*" "*rex:work:1.2*")
+                     (sort (mapcar #'buffer-name (rexel--session-buffers "s1")) #'string<)))
+      (should (= 2 (hash-table-count (rexel--conn-blocks conn))
+                 (rexel-test--count "data.connect" sent)))
+      ;; Messages wait no longer.
+      (let ((process (websocket-conn (rexel--conn-ws conn))))
+        (should-not (process-get process :handling))
+        (should-not (process-get process :in-order))))))
+
+(ert-deftest rexel-test-quit-while-a-buffer-is-made ()
+  "A quit in the mode hook drops no other message."
+  (rexel-test--with-waiting-hook _sent conn
+      (lambda ()
+        (rexel-test--receive-view conn "s2" 1 "block:00000b")
+        (rexel-test--receive-view conn "s1" 2 "block:00000a" "block:00000c"))
+    (push (lambda ()
+            (when (string-prefix-p "*rex:play" (buffer-name))
+              (signal 'quit nil)))
+          ghostel-mode-hook)
+    (condition-case nil
+        (rexel-test--receive-view conn "s1" 1 "block:00000a")
+      (quit (ert-fail "The handler quit")))
+    (should-not (rexel--session-buffers "s2"))
+    (should (= 2 (length (rexel--session-buffers "s1"))))))
+
+(ert-deftest rexel-test-block-moved-while-its-buffer-is-made ()
+  "A block that moves to another session meanwhile has one buffer, there."
+  (rexel-test--with-waiting-hook sent conn
+      (lambda ()
+        (rexel-test--receive
+         conn '((type . "event")
+                (payload . ((type . "session_event")
+                            (payload . ((session_id . "s1")
+                                        (event . ((type . "block_closed")
+                                                  (payload . ((block_id . "block:00000a")))))))))))
+        (rexel-test--receive-view conn "s2" 5 "block:00000a"))
+    (rexel-test--receive-view conn "s1" 1 "block:00000a")
+    (should-not (rexel--session-buffers "s1"))
+    (should (= 1 (length (rexel--session-buffers "s2"))))
+    (should (eq (car (rexel--session-buffers "s2"))
+                (gethash "block:00000a" (rexel--conn-blocks conn))))))
+
+(ert-deftest rexel-test-session-left-while-a-buffer-is-made ()
+  "A detach or a redial while a buffer is made leaves no buffer."
+  (let ((other (rexel-test--ws)))
+    (unwind-protect
+        (dolist (leave (list (lambda (conn) (rexel--forget-session conn "s1"))
+                             (lambda (conn) (setf (rexel--conn-ws conn) other))
+                             nil))
+          (rexel-test--with-waiting-hook sent conn
+              (and leave (lambda () (funcall leave conn)))
+            ;; Left before, as when a new tab's answer waited for a buffer.
+            (unless leave (rexel--forget-session conn "s1"))
+            (should-error (rexel--ensure-block-buffer conn "s1" "block:00000a")
+                          :type 'user-error)
+            (should (= 0 (hash-table-count (rexel--conn-blocks conn))))
+            (should-not (get-buffer "*rex:work:00000a*"))
+            (should-not (rexel--session-buffers "s1"))
+            (should-not sent)))
+      (rexel-test--ws-delete other))))
 
 (ert-deftest rexel-test-read-tab-uses-the-choice-function ()
   "The tab prompt goes through `rexel-read-choice-function'."
@@ -4523,7 +4655,8 @@ passed on.  Return (PROMPTS . METHODS), the methods oldest first."
 (ert-deftest rexel-test-remote-block-starts-under-the-prefix ()
   "The buffer of a block on a server with a TRAMP prefix is in a directory there."
   (let ((conn (rexel--make-conn :endpoints (list "x") :host "studio"
-                                :tramp "/ssh:studio:"))
+                                :tramp "/ssh:studio:"
+                                :sessions (list (cons "s" "work"))))
         (rexel-tramp-hosts nil))
     (cl-letf (((symbol-function 'ghostel-make-terminal)
                (lambda (buffer &rest _) buffer))
@@ -4676,6 +4809,7 @@ passed on.  Return (PROMPTS . METHODS), the methods oldest first."
           (rexel-block-mode-hook (list (lambda () (error "Hook failed"))))
           (debug-on-error nil)
           (inhibit-message t))
+      (setf (rexel--conn-sessions conn) (list (cons "s" "work")))
       (cl-letf (((symbol-function 'ghostel-make-terminal)
                  (lambda (buffer &rest _) buffer)))
         (should (eq (current-buffer)
